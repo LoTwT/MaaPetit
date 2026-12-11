@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import clsx from 'clsx';
 import { Pin, RotateCcw, Target } from 'lucide-react';
 import { useHandbookProgress } from '@/hooks/useHandbookProgress';
+import { useIsMobile } from '@/hooks/useIsMobile';
 import { handbookName } from '@/utils/handbook';
 import {
   creatureAreaFilters,
@@ -88,6 +89,26 @@ export function CreatureWorkbenchModal({
   const { t, i18n } = useTranslation();
   const language = i18n.resolvedLanguage ?? i18n.language;
   const isPage = variant === 'page';
+  const isMobile = useIsMobile();
+  const modeInHeader = isPage && !isMobile;
+  const modeGroup = useRef<HTMLDivElement>(null);
+  const pendingFocusIndex = useRef(-1);
+  // The breakpoint moves this group between parents. Capture focus before React detaches it.
+  const attachModeGroup = useCallback((group: HTMLDivElement | null) => {
+    modeGroup.current = group;
+    if (!group) return;
+    return () => {
+      pendingFocusIndex.current = Array.from(group.children).findIndex(
+        (button) => button === document.activeElement,
+      );
+      modeGroup.current = null;
+    };
+  }, []);
+  useLayoutEffect(() => {
+    const button = modeGroup.current?.children[pendingFocusIndex.current];
+    if (button instanceof HTMLButtonElement) button.focus();
+    pendingFocusIndex.current = -1;
+  });
   const [mode, setMode] = useState<WorkbenchMode>('browse');
   const [id, setId] = useState(initialCreatureId);
   const [layout, setLayout] = useState<HandbookLayout>('grid');
@@ -409,6 +430,16 @@ export function CreatureWorkbenchModal({
     },
   ];
 
+  const modeChoice = (
+    <HandbookChoice
+      ref={attachModeGroup}
+      value={mode}
+      onChange={setMode}
+      label={t('handbook.creatures')}
+      options={modeOptions}
+    />
+  );
+
   return (
     <HandbookModal
       open={open}
@@ -453,19 +484,7 @@ export function CreatureWorkbenchModal({
               current={owned.size}
               total={creatures.length}
             />
-            <div className="mp-segmented" role="group" aria-label={t('handbook.creatures')}>
-              {modeOptions.map((option) => (
-                <button
-                  key={option.id}
-                  type="button"
-                  aria-pressed={mode === option.id}
-                  onClick={() => setMode(option.id)}
-                  className={clsx('mp-segmented-item', mode === option.id && 'is-active')}
-                >
-                  {option.label}
-                </button>
-              ))}
-            </div>
+            {modeInHeader && modeChoice}
           </>
         ) : undefined
       }
@@ -474,14 +493,7 @@ export function CreatureWorkbenchModal({
         detailContent
       ) : (
         <div className="flex-1 flex flex-col gap-4">
-          {!isPage && (
-            <HandbookChoice
-              value={mode}
-              onChange={setMode}
-              label={t('handbook.creatures')}
-              options={modeOptions}
-            />
-          )}
+          {!modeInHeader && modeChoice}
 
           {mode === 'planner' ? (
             <CreaturePlannerPanel

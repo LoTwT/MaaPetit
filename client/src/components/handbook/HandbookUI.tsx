@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, type ReactNode } from 'react';
+import { useEffect, useId, useRef, type ReactNode, type Ref } from 'react';
 import { ArrowLeft, Check, Grid2X2, List, Search, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import clsx from 'clsx';
@@ -237,14 +237,16 @@ export function HandbookChoice<T extends string>({
   options,
   onChange,
   label,
+  ref,
 }: {
+  ref?: Ref<HTMLDivElement>;
   value: T;
   options: ReadonlyArray<{ id: T; label: string }>;
   onChange: (value: T) => void;
   label: string;
 }) {
   return (
-    <div role="group" aria-label={label} className="mp-segmented">
+    <div ref={ref} role="group" aria-label={label} className="mp-segmented">
       {options.map((option) => (
         <button
           key={option.id}

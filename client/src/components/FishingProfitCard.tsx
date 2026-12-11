@@ -172,7 +172,7 @@ export function FishingProfitCard({
                   })}
                 </div>
               </div>
-              <div className="grid grid-cols-3 gap-2">
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
                 {(
                   [
                     ['star1', '1 星权重'],
@@ -246,6 +246,7 @@ export function FishingProfitCard({
                 <span className="text-text-secondary">入锅范围</span>
                 <Segmented
                   label="时鱼汤入锅范围"
+                  className="max-w-full flex-wrap"
                   value={settings.soupScope}
                   onChange={handleScopeChange}
                   options={
