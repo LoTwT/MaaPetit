@@ -8,6 +8,7 @@ Nothing here starts tasks, controls the game or contacts the network.
 from datetime import datetime
 import argparse
 import errno
+import io
 import json
 import os
 from pathlib import Path
@@ -26,7 +27,6 @@ MANUAL = ROOT / "docs" / "manual.md"
 _DEFAULT_MANUAL = MANUAL
 PROTOCOL_VERSION = "2025-06-18"
 MAX_BACKUPS = 20
-START_TASK = "__MXU_PRETASK__start_game"
 # Not safe to turn on for users: they exist for development and need manual setup.
 HIDDEN_GROUPS = {"developer", "developer_zhaoxi", "developer_xinghai"}
 ROUTE_TEST_ENTRY = "MaaPetit_RouteTest"
@@ -661,8 +661,10 @@ def main():
     parser.add_argument("--allow-write", action="store_true", help="允许修改配置；默认只读")
     ALLOW_WRITE = parser.parse_args().allow_write
     # Keep Chinese text and line endings intact on a Windows console pipe.
-    sys.stdin.reconfigure(encoding="utf-8")
-    sys.stdout.reconfigure(encoding="utf-8", newline="\n")
+    if isinstance(sys.stdin, io.TextIOWrapper):
+        sys.stdin.reconfigure(encoding="utf-8")
+    if isinstance(sys.stdout, io.TextIOWrapper):
+        sys.stdout.reconfigure(encoding="utf-8", newline="\n")
     for line in sys.stdin:
         if not line.strip():
             continue

@@ -558,6 +558,194 @@ class TestResidentCollectionClaimAssist(unittest.TestCase):
         self.assertEqual(got_empty, 0)
         self.assertLessEqual(static_clock[0], 2.5)
 
+    def test_collection_value_page_advances_animated_splash_skips_record_card_with_esc_and_claims_multiple_milestones(
+        self,
+    ) -> None:
+        from maapetit.agent.claim_assist import (
+            ENCYCLOPEDIA_SETTLE_CARD_ROI,
+            ENCYCLOPEDIA_SETTLE_SKIP_ROI,
+            ENCYCLOPEDIA_SETTLE_TEXT_ROI,
+            REWARD_POPUP_PROMPT_ROI,
+        )
+
+        # Simulate p1 with continuously glowing bottom particles (>300 changed pixels every poll),
+        # which previously kept _frame_animating True forever and blocked clicking until 15s timeout.
+        splash_a = np.full((720, 1280, 3), (60, 180, 220), dtype=np.uint8)
+        splash_b = splash_a.copy()
+        splash_b[520:640, 580:700] = (180, 245, 255)
+        card_frame = np.full((720, 1280, 3), (75, 195, 230), dtype=np.uint8)
+        value_frame = np.full((720, 1280, 3), (85, 200, 235), dtype=np.uint8)
+
+        stage = ["p1"]
+        splash_tick = [0]
+        clock = [0.0]
+        clicks: list[tuple[int, int]] = []
+        keys: list[int] = []
+        logs: list[str] = []
+
+        def _capture():
+            st = stage[0]
+            if st == "p1":
+                splash_tick[0] += 1
+                return splash_a if splash_tick[0] % 2 == 1 else splash_b
+            if st == "p2":
+                return card_frame
+            return value_frame
+
+        def _sleep(sec: float) -> bool:
+            clock[0] += max(0.0, float(sec))
+            if stage[0] == "p3_sliding":
+                stage[0] = "p3_claim_2"
+            return True
+
+        class _FlowRuntime:
+            stopped = False
+
+            def log(self, msg: str, **_kw):
+                logs.append(msg)
+
+            def find_text(self, keywords, *, roi=None, frame=None, exact=False):
+                del frame
+                kws = (keywords,) if isinstance(keywords, str) else tuple(keywords)
+                st = stage[0]
+                if roi == ENCYCLOPEDIA_HEADER_ROI:
+                    if st == "p4_main":
+                        text = "万象收藏"
+                    elif st in ("p3_claim_1", "p3_sliding", "p3_claim_2", "p3_done"):
+                        text = "万象收藏值"
+                    else:
+                        return None
+                    for kw in kws:
+                        if (text == kw) if exact else (kw in text):
+                            return SimpleNamespace(text=text, box=(68, 21, 113, 27))
+                    return None
+                if roi == ENCYCLOPEDIA_SETTLE_TEXT_ROI and st == "p1":
+                    for kw in kws:
+                        if kw in "有79条新的万象记录":
+                            return SimpleNamespace(text="有79条新的万象记录", box=(430, 262, 416, 45))
+                    return None
+                if roi == ENCYCLOPEDIA_SETTLE_SKIP_ROI and st == "p2":
+                    for kw in kws:
+                        if kw in "跳过":
+                            return SimpleNamespace(text="跳过", box=(1177, 22, 75, 24))
+                    return None
+                if roi == ENCYCLOPEDIA_SETTLE_CARD_ROI and st == "p2":
+                    for kw in kws:
+                        if kw in "总计收藏值":
+                            return SimpleNamespace(text="总计收藏值", box=(637, 401, 133, 31))
+                    return None
+                if roi == REWARD_POPUP_PROMPT_ROI and st in ("reward_1", "reward_2"):
+                    for kw in kws:
+                        if kw in "点击屏幕继续":
+                            return SimpleNamespace(text="点击屏幕继续", box=(588, 647, 102, 22))
+                    return None
+                if st in ("p3_claim_1", "p3_claim_2") and "领取" in kws and exact:
+                    return SimpleNamespace(text="领取", box=(605, 524, 70, 27))
+                if st == "p3_done" and "领取" in kws and not exact:
+                    return SimpleNamespace(text="已领取", box=(277, 524, 71, 27))
+                return None
+
+        def _click(x: int, y: int, delay: float) -> bool:
+            clock[0] += max(0.0, float(delay))
+            clicks.append((x, y))
+            st = stage[0]
+            if st == "p1":
+                stage[0] = "p2"
+            elif st == "p3_claim_1" and 590 <= x <= 690 and 515 <= y <= 560:
+                stage[0] = "reward_1"
+            elif st == "reward_1":
+                stage[0] = "p3_sliding"
+            elif st == "p3_claim_2" and 590 <= x <= 690 and 515 <= y <= 560:
+                stage[0] = "reward_2"
+            elif st == "reward_2":
+                stage[0] = "p3_done"
+            return True
+
+        def _press_key(code: int, delay: float) -> bool:
+            clock[0] += max(0.0, float(delay))
+            keys.append(code)
+            if code == 27 and stage[0] == "p2":
+                stage[0] = "p3_claim_1"
+            elif code == 27 and stage[0] == "p3_done":
+                stage[0] = "p4_main"
+            return True
+
+        got = claim_encyclopedia_collection_value_page(
+            _FlowRuntime(),
+            None,
+            return_to_main=True,
+            capture_fn=_capture,
+            click_fn=_click,
+            press_key_fn=_press_key,
+            sleep_fn=_sleep,
+            now_fn=lambda: clock[0],
+            is_stopped=lambda: False,
+        )
+        self.assertEqual(got, 2)
+        self.assertEqual(stage[0], "p4_main")
+        self.assertEqual(keys, [27, 27])
+        # p1 advance click + 2 centered claims + 2 reward dismissals
+        self.assertEqual(clicks[0], (640, 660))
+        self.assertEqual(clicks[1], (640, 537))
+        self.assertEqual(clicks[2], (640, 675))
+        self.assertEqual(clicks[3], (640, 537))
+        self.assertEqual(clicks[4], (640, 675))
+        self.assertLess(clock[0], 8.0)
+        self.assertTrue(any("Esc" in msg for msg in logs))
+
+    def test_collection_value_page_skips_record_card_via_click_fallback_and_ultrawide_return(self) -> None:
+        # 21:9 normalized frame (1680x720) without key-input callback:
+        # 1st card exposes OCR "跳过" at right-anchored ROI; 2nd card exposes only "总计收藏值"
+        # and clicks right-anchored skip fallback; return clicks right-anchored close X.
+        wide = np.full((720, 1680, 3), (85, 200, 235), dtype=np.uint8)
+        stage = ["card_with_skip"]
+        clock = [0.0]
+        clicks: list[tuple[int, int]] = []
+
+        class _WideCardRuntime:
+            stopped = False
+
+            def find_text(self, keywords, *, roi=None, frame=None, exact=False):
+                del frame, exact
+                kws = (keywords,) if isinstance(keywords, str) else tuple(keywords)
+                st = stage[0]
+                if roi == ENCYCLOPEDIA_HEADER_ROI:
+                    if st == "value_done":
+                        return SimpleNamespace(text="万象收藏值", box=(68, 21, 113, 27))
+                    if st == "main":
+                        return SimpleNamespace(text="万象收藏", box=(60, 23, 89, 23))
+                    return None
+                if st == "card_with_skip" and "跳过" in kws and roi == (1480, 0, 200, 90):
+                    return SimpleNamespace(text="跳过", box=(1577, 22, 75, 24))
+                if st == "card_only" and "总计收藏值" in kws and roi == (700, 350, 380, 260):
+                    return SimpleNamespace(text="总计收藏值", box=(837, 401, 133, 31))
+                return None
+
+        def _click(x: int, y: int, delay: float) -> bool:
+            clock[0] += delay
+            clicks.append((x, y))
+            if stage[0] == "card_with_skip" and (x, y) == (1614, 34):
+                stage[0] = "card_only"
+            elif stage[0] == "card_only" and (x, y) == (1595, 34):
+                stage[0] = "value_done"
+            elif stage[0] == "value_done" and (x, y) == (1622, 40):
+                stage[0] = "main"
+            return True
+
+        got = claim_encyclopedia_collection_value_page(
+            _WideCardRuntime(),
+            None,
+            return_to_main=True,
+            capture_fn=lambda: wide,
+            click_fn=_click,
+            sleep_fn=lambda s: (clock.__setitem__(0, clock[0] + s), True)[1],
+            now_fn=lambda: clock[0],
+            is_stopped=lambda: False,
+        )
+        self.assertEqual(got, 0)
+        self.assertEqual(stage[0], "main")
+        self.assertEqual(clicks, [(1614, 34), (1595, 34), (1622, 40)])
+
     def test_footprints_and_encyclopedia_options_wired(self) -> None:
         exp_opts = json.loads((ROOT / "tasks" / "Exploration.json").read_text(encoding="utf-8"))
         exp_pipe = json.loads((ROOT / "resource" / "pipeline" / "exploration.json").read_text(encoding="utf-8"))
@@ -1633,6 +1821,462 @@ class TestAutoDialogueHighFrequencyBurst(unittest.TestCase):
                 match_dialogue_choice_blacklist(menu, DEFAULT_DIALOGUE_CHOICE_BLACKLIST),
                 f"normal story choice should not be blocked: {menu}",
             )
+
+    def test_closing_farewell_line_beyond_one_second_and_alpha_fade_never_fires_stray_f(self) -> None:
+        from maapetit.agent.daily.exploration import DialogueHit
+
+        bg = np.full((720, 1280, 3), (75, 110, 95), dtype=np.float32)
+
+        def _bubble(x1: int, y0: int = 570, alpha: float = 1.0) -> np.ndarray:
+            frame = bg.copy()
+            frame[520:685, 350:938] = (212, 234, 236)
+            frame[y0 : y0 + 18, 410:x1] = (55, 65, 80)
+            return np.clip(frame * alpha + bg * (1.0 - alpha), 0, 255).astype(np.uint8)
+
+        blank = bg.astype(np.uint8)
+        question_frame = _bubble(590, y0=560)
+        farewell_partial = _bubble(530, y0=580)
+        farewell_full = _bubble(710, y0=580)
+        farewell_fading_94 = _bubble(710, y0=580, alpha=0.94)
+        farewell_fading_90 = _bubble(710, y0=580, alpha=0.90)
+        menu_boxes = ((856, 232, 220, 42), (856, 440, 220, 42))
+
+        # Reproduces Issue #139 v0.2.4 log (08:03:41-08:03:46):
+        # [0.00, 0.35): Blacklisted neighbor menu ("出发，去星海旅行！" / "没什么事，再见！") -> paused.
+        # [0.35, 0.48): User clicks "没什么事，再见！"; pills vanish while old question bubble lingers -> no stray F!
+        # [0.48, 0.65): Farewell line typing -> speeds up once (F #1).
+        # [0.65, 0.85): Farewell line teardrop -> advances once (F #2).
+        # [0.85, 2.30): Closing animation lasts 1.45s (> old 1.0s CLOSING_LINE_GUARD), then alpha-fades
+        #               (0.94 -> 0.90) and briefly flickers None for 1 tick -> must NEVER fire a stray F!
+        # [2.30, 3.00]: Overworld restored (None).
+        def _timeline(t: float):
+            if t < 0.35:
+                return question_frame, DialogueHit(
+                    "choice", "choice_2", 1.0, 1.0, box=menu_boxes[0], choice_count=2, choice_boxes=menu_boxes
+                )
+            if t < 0.48:
+                return question_frame, DialogueHit("typing", "bubble_quote.png", 0.99, 0.99)
+            if t < 0.65:
+                return farewell_partial, DialogueHit("typing", "bubble_quote.png", 0.99, 0.99)
+            if t < 0.85:
+                return farewell_full, DialogueHit("teardrop", "continue_gold.png", 0.99, 0.99)
+            if t < 2.00:
+                return farewell_full, DialogueHit("typing", "bubble_quote.png", 0.99, 0.99)
+            if t < 2.10:
+                return farewell_fading_94, DialogueHit("typing", "bubble_quote.png", 0.98, 0.98)
+            if t < 2.20:
+                return farewell_fading_90, DialogueHit("typing", "bubble_quote.png", 0.96, 0.97)
+            if t < 2.25:
+                return blank, None  # transient 1-frame fade flicker
+            if t < 2.30:
+                return farewell_fading_90, DialogueHit("typing", "bubble_quote.png", 0.96, 0.97)
+            return blank, None
+
+        res = self._run_dialogue_timeline(
+            timeline_fn=_timeline,
+            stop_at=2.95,
+            ocr_texts_by_t=lambda _t: ["出发，去星海旅行！", "没什么事，再见！"],
+        )
+        adv_times = [t for t, _ in res["advances"]]
+        self.assertEqual(res["choice_clicks"], [], "neighbor menu must stay paused")
+        self.assertEqual(
+            len(adv_times),
+            2,
+            f"expected exactly 2 advances (farewell typing + teardrop) and zero stray closing F, got {adv_times}",
+        )
+        self.assertTrue(0.48 <= adv_times[0] < 0.65, f"expected farewell typing speedup in [0.48, 0.65): {adv_times}")
+        self.assertTrue(0.65 <= adv_times[1] < 0.85, f"expected farewell teardrop advance in [0.65, 0.85): {adv_times}")
+
+    def test_auto_closing_typing_only_farewell_never_retries_unchanged_static_text(self) -> None:
+        from maapetit.agent.daily.exploration import DialogueHit
+
+        bg = np.full((720, 1280, 3), (50, 60, 55), dtype=np.float32)
+
+        def _bubble(x1: int, alpha: float = 1.0) -> np.ndarray:
+            frame = bg.copy()
+            frame[520:685, 350:938] = (212, 234, 236)
+            frame[570:588, 410:x1] = (55, 65, 80)
+            return np.clip(frame * alpha + bg * (1.0 - alpha), 0, 255).astype(np.uint8)
+
+        blank = bg.astype(np.uint8)
+        static_farewell = _bubble(680, alpha=1.0)
+        fading_farewell = _bubble(680, alpha=0.92)
+
+        # Auto-closing farewell with no teardrop stays static for 1.8s (> old 1.2s TYPING_RETRY_GUARD):
+        # must press F at most once, never re-firing on unchanged or fading text.
+        def _closing_timeline(t: float):
+            if t < 1.50:
+                return static_farewell, DialogueHit("typing", "bubble_quote.png", 0.99, 0.99)
+            if t < 1.80:
+                return fading_farewell, DialogueHit("typing", "bubble_quote.png", 0.97, 0.98)
+            return blank, None
+
+        res = self._run_dialogue_timeline(timeline_fn=_closing_timeline, stop_at=2.20)
+        adv_times = [t for t, _ in res["advances"]]
+        self.assertEqual(len(adv_times), 1, f"must not retry F on unchanged static/fading typing bubble: {adv_times}")
+
+        # Conversely, when a real typing line continues revealing new characters after the first F,
+        # the text signature changes and allows follow-up speedup cleanly.
+        typing_early = _bubble(500)
+        typing_more = _bubble(660)
+
+        def _growing_timeline(t: float):
+            if t < 0.20:
+                return typing_early, DialogueHit("typing", "bubble_quote.png", 0.99, 0.99)
+            if t < 0.50:
+                return typing_more, DialogueHit("typing", "bubble_quote.png", 0.99, 0.99)
+            return blank, None
+
+        res_grow = self._run_dialogue_timeline(timeline_fn=_growing_timeline, stop_at=0.60)
+        self.assertEqual(len(res_grow["advances"]), 2, f"growing typing text should advance again: {res_grow['advances']}")
+
+    def test_dialogue_detector_suppresses_fading_stacked_and_unscaled_16x10_interact_f(self) -> None:
+        from maapetit.agent.daily.exploration import DialogueDetector, PICKUP_PILL_X, QUOTE_ROI
+        from maapetit.agent.game_view import scale_bottom_anchored_roi
+
+        detector = DialogueDetector()
+        if not detector.ready or detector._quote_template is None or detector._interact_f_template is None:
+            self.skipTest("dialogue or interact_f templates missing")
+
+        def _base_closing_frame(bg_bgr: tuple[int, int, int], v_scale: float) -> np.ndarray:
+            frame = np.full((720, 1280, 3), bg_bgr, dtype=np.uint8)
+            frame[520:695, 340:950] = (212, 234, 236)
+            frame[570:595, 420:760] = (55, 65, 80)
+            quote_tpl, _, _ = detector._templates_for_scale(v_scale)
+            assert quote_tpl is not None
+            _, q_bgr, q_alpha = quote_tpl
+            qx, qy, _, _ = scale_bottom_anchored_roi(QUOTE_ROI, v_scale, pad_y=4)
+            qh, qw = q_bgr.shape[:2]
+            alpha = q_alpha[:, :, None].astype(np.float32) / 255.0
+            dst = frame[qy + 4 : qy + 4 + qh, qx : qx + qw].astype(np.float32)
+            frame[qy + 4 : qy + 4 + qh, qx : qx + qw] = np.clip(
+                q_bgr.astype(np.float32) * alpha + dst * (1.0 - alpha), 0, 255
+            ).astype(np.uint8)
+            # Charcoal `[F] 艾莎莎尼` pill inside CHOICE_ROI
+            frame[418:456, PICKUP_PILL_X : PICKUP_PILL_X + 185] = (42, 46, 53)
+            frame[428:446, PICKUP_PILL_X + 26 : PICKUP_PILL_X + 96] = (235, 235, 235)
+            return frame
+
+        raw_f = detector._interact_f_template
+        fh, fw = raw_f.shape[:2]
+
+        # 1. Fading-in `[F]` at 60% opacity over bright sky must suppress detection.
+        sky_frame = _base_closing_frame((210, 200, 180), 1.0)
+        patch = sky_frame[430 : 430 + fh, 842 : 842 + fw].astype(np.float32)
+        sky_frame[430 : 430 + fh, 842 : 842 + fw] = np.clip(
+            raw_f.astype(np.float32) * 0.60 + patch * 0.40, 0, 255
+        ).astype(np.uint8)
+        self.assertIsNone(detector.detect(sky_frame, include_waiting=True, vertical_scale=1.0))
+
+        # 2. Stacked `[F]` prompt higher up inside CHOICE_ROI (y=260, above INTERACT_F_ROI y=340).
+        stacked_frame = _base_closing_frame((75, 110, 95), 1.0)
+        stacked_frame[260 : 260 + fh, 842 : 842 + fw] = raw_f
+        self.assertIsNone(detector.detect(stacked_frame, include_waiting=True, vertical_scale=1.0))
+
+        # 3. Native 16:10 (`vertical_scale=0.9`) with an unscaled `[F]` badge (as observed in v0.2.4 logs).
+        unscaled_16x10 = _base_closing_frame((75, 110, 95), 0.9)
+        unscaled_16x10[430 : 430 + fh, 842 : 842 + fw] = raw_f
+        self.assertIsNone(detector.detect(unscaled_16x10, include_waiting=True, vertical_scale=0.9))
+
+    def test_bubble_text_sig_is_fade_invariant_yet_detects_typing_and_colored_text(self) -> None:
+        from maapetit.agent.daily.exploration import Exploration
+
+        split_bg = np.full((720, 1280, 3), (40, 50, 45), dtype=np.float32)
+        split_bg[:, 640:] = (200, 215, 220)
+
+        def _thin_text_frame(n_chars: int, *, color: tuple[int, int, int] = (55, 65, 80), alpha: float = 1.0) -> np.ndarray:
+            bubble = split_bg.copy()
+            bubble[520:685, 350:938] = (212, 234, 236)
+            for i in range(n_chars):
+                x0 = 400 + i * 20
+                bubble[570:588, x0 : x0 + 2] = color
+                bubble[570:572, x0 : x0 + 14] = color
+                bubble[578:580, x0 : x0 + 14] = color
+                bubble[570:588, x0 + 12 : x0 + 14] = color
+            return np.clip(bubble * alpha + split_bg * (1.0 - alpha), 0, 255).astype(np.uint8)
+
+        sig_10 = Exploration._bubble_text_sig(_thin_text_frame(10, alpha=1.0))
+        for fade_alpha in (0.97, 0.94, 0.90, 0.85):
+            sig_fade = Exploration._bubble_text_sig(_thin_text_frame(10, alpha=fade_alpha))
+            self.assertFalse(
+                Exploration._bubble_text_changed(sig_10, sig_fade),
+                f"alpha fade {fade_alpha} must not look like changed dialogue text",
+            )
+
+        for color in ((55, 65, 80), (80, 175, 95), (60, 175, 225), (145, 165, 180)):
+            sig_partial = Exploration._bubble_text_sig(_thin_text_frame(6, color=color, alpha=1.0))
+            sig_partial_fade = Exploration._bubble_text_sig(_thin_text_frame(6, color=color, alpha=0.90))
+            sig_full = Exploration._bubble_text_sig(_thin_text_frame(10, color=color, alpha=1.0))
+            self.assertFalse(Exploration._bubble_text_changed(sig_partial, sig_partial_fade))
+            self.assertTrue(Exploration._bubble_text_changed(sig_partial, sig_full))
+
+    def test_bubble_text_sig_tolerates_closing_bounce_scale_yet_detects_new_text(self) -> None:
+        from maapetit.agent.daily.exploration import Exploration
+
+        def _render_multiline(line_counts: tuple[int, ...], *, glyph_offset: int = 0) -> np.ndarray:
+            frame = np.full((720, 1280, 3), (60, 85, 72), dtype=np.uint8)
+            frame[520:685, 350:938] = (212, 234, 236)
+            for row, count in enumerate(line_counts):
+                y = 555 + row * 32
+                for i in range(count):
+                    x = 390 + i * 20
+                    kind = (i + row + glyph_offset) % 3
+                    if kind == 0:
+                        frame[y : y + 18, x : x + 2] = (55, 65, 80)
+                        frame[y : y + 2, x : x + 14] = (55, 65, 80)
+                        frame[y + 16 : y + 18, x : x + 14] = (55, 65, 80)
+                        frame[y : y + 18, x + 12 : x + 14] = (55, 65, 80)
+                    elif kind == 1:
+                        frame[y : y + 18, x + 6 : x + 8] = (55, 65, 80)
+                        frame[y + 8 : y + 10, x : x + 14] = (55, 65, 80)
+                    else:
+                        frame[y : y + 18, x : x + 3] = (55, 65, 80)
+                        frame[y + 15 : y + 18, x : x + 14] = (55, 65, 80)
+            return frame
+
+        def _scale_bounce(frame: np.ndarray, scale: float) -> np.ndarray:
+            # Simulate Unity closing bubble spring-bounce around bottom-center pivot (640, 685).
+            cx, cy = 640.0, 685.0
+            mat = np.array(
+                [
+                    [scale, 0.0, cx * (1.0 - scale)],
+                    [0.0, scale, cy * (1.0 - scale)],
+                ],
+                dtype=np.float32,
+            )
+            return cv2.warpAffine(frame, mat, (1280, 720), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+
+        base_3line = _render_multiline((16, 16, 12))
+        sig_base = Exploration._bubble_text_sig(base_3line)
+        for bounce_scale in (1.012, 1.024, 1.032):
+            bounced = _scale_bounce(base_3line, bounce_scale)
+            sig_bounced = Exploration._bubble_text_sig(bounced)
+            self.assertFalse(
+                Exploration._bubble_text_changed(sig_base, sig_bounced),
+                f"closing bounce scale {bounce_scale} must still match the same dialogue line",
+            )
+
+        # Typing more characters on line 3 or replacing the line with different text must still count as changed.
+        sig_line3_typed = Exploration._bubble_text_sig(_render_multiline((16, 16, 15)))
+        sig_diff_page = Exploration._bubble_text_sig(_render_multiline((16, 16, 12), glyph_offset=1))
+        self.assertTrue(Exploration._bubble_text_changed(sig_base, sig_line3_typed))
+        self.assertTrue(Exploration._bubble_text_changed(sig_base, sig_diff_page))
+
+        # Single-line typing (+1 char) must also be detected immediately.
+        sig_1l_10 = Exploration._bubble_text_sig(_render_multiline((10,)))
+        sig_1l_11 = Exploration._bubble_text_sig(_render_multiline((11,)))
+        self.assertTrue(Exploration._bubble_text_changed(sig_1l_10, sig_1l_11))
+
+    def test_closing_bounce_waiting_gap_and_overworld_exit_latch(self) -> None:
+        from maapetit.agent.daily import exploration as exp_mod
+        from maapetit.agent.daily.exploration import DialogueHit, Exploration
+        from maapetit.agent.game_keys import Binding
+
+        bg = np.full((720, 1280, 3), (65, 90, 75), dtype=np.uint8)
+
+        def _make_bubble(line_counts: tuple[int, ...], *, glyph_offset: int = 0) -> np.ndarray:
+            f = bg.copy()
+            f[520:685, 350:938] = (212, 234, 236)
+            for row, count in enumerate(line_counts):
+                y = 555 + row * 32
+                for i in range(count):
+                    x = 390 + i * 20
+                    if (i + row + glyph_offset) % 2 == 0:
+                        f[y : y + 18, x : x + 3] = (55, 65, 80)
+                        f[y : y + 3, x : x + 14] = (55, 65, 80)
+                    else:
+                        f[y : y + 18, x + 5 : x + 8] = (55, 65, 80)
+                        f[y + 14 : y + 17, x : x + 14] = (55, 65, 80)
+            return f
+
+        def _scale_bounce(frame: np.ndarray, scale: float) -> np.ndarray:
+            cx, cy = 640.0, 685.0
+            mat = np.array(
+                [[scale, 0.0, cx * (1.0 - scale)], [0.0, scale, cy * (1.0 - scale)]],
+                dtype=np.float32,
+            )
+            return cv2.warpAffine(frame, mat, (1280, 720), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+
+        d1_partial = _make_bubble((6,))
+        d1_full = _make_bubble((16, 16, 12))
+        d1_bounced = _scale_bounce(d1_full, 1.028)
+        d2_partial = _make_bubble((7,), glyph_offset=1)
+        d2_full = _make_bubble((14, 10), glyph_offset=1)
+
+        clock = [0.0]
+        advances: list[float] = []
+
+        class _FakeJob:
+            succeeded = True
+
+            def wait(self):
+                return self
+
+        class _FakeController:
+            def post_click_key(self, code: int):
+                del code
+                advances.append(round(clock[0], 4))
+                return _FakeJob()
+
+        class _FakeAdapter:
+            capture_requires_foreground = False
+
+            def window_alive(self) -> bool:
+                return True
+
+            def minimized(self) -> bool:
+                return False
+
+            def foreground(self) -> bool:
+                return True
+
+            def capturable(self) -> bool:
+                return True
+
+            def release(self) -> None:
+                return None
+
+        class _FakeClock:
+            @staticmethod
+            def monotonic() -> float:
+                return clock[0]
+
+            @staticmethod
+            def sleep(sec: float) -> None:
+                clock[0] += max(0.0, float(sec))
+
+        class _StateFrame(np.ndarray):
+            hit: DialogueHit | None = None
+            has_bubble: bool = False
+            overworld_f: bool = False
+            tab_hud: bool = False
+
+        def _tag(
+            arr: np.ndarray,
+            hit: DialogueHit | None,
+            *,
+            has_bubble: bool,
+            overworld_f: bool = False,
+            tab_hud: bool = False,
+        ):
+            v = arr.view(_StateFrame)
+            v.hit = hit
+            v.has_bubble = has_bubble
+            v.overworld_f = overworld_f
+            v.tab_hud = tab_hud
+            return v
+
+        class _AwareDetector:
+            ready = True
+
+            def has_bubble_body(self, frame) -> bool:
+                return bool(getattr(frame, "has_bubble", False))
+
+            def has_overworld_interact_f(self, frame) -> bool:
+                return bool(getattr(frame, "overworld_f", False))
+
+            def detect(self, frame, *, include_waiting: bool = False):
+                if getattr(frame, "overworld_f", False):
+                    return None
+                hit = getattr(frame, "hit", None)
+                if hit is not None and hit.kind == "waiting" and not include_waiting:
+                    return None
+                return hit
+
+        # Timeline reproduces the exact real-world neighbor exit sequence:
+        # [0.00, 0.12): Dialogue 1 typing partial -> F #1
+        # [0.12, 0.45): Waiting dots (`○ ○ ○`) with full text
+        # [0.45, 0.52): 1-frame gap after dots vanish before teardrop -> must NOT press F
+        # [0.52, 0.65): Teardrop -> F #2
+        # [0.65, 0.80): Closing static bubble
+        # [0.80, 0.86): Overworld `[F]` flashes on while bubble starts bouncing -> latches exit
+        # [0.86, 1.02): `[F]` blinks off during HUD slide-in while bubble bounces 1.028x -> must NOT press F
+        # [1.02, 1.12): `Tab` HUD slides in while bubble lingers -> suppressed & latched
+        # [1.12, 1.35): Overworld clean (bubble gone -> exit latch clears)
+        # [1.35, 1.50): Brand-new Dialogue 2 typing -> F #3
+        # [1.50, 1.65): Dialogue 2 teardrop -> F #4
+        def _timeline(t: float):
+            if t < 0.12:
+                return _tag(d1_partial, DialogueHit("typing", "bubble_quote.png", 0.99, 0.99), has_bubble=True)
+            if t < 0.45:
+                return _tag(d1_full, DialogueHit("waiting", "continue_dots.png", 1.0, 1.0), has_bubble=True)
+            if t < 0.52:
+                return _tag(d1_full, DialogueHit("typing", "bubble_quote.png", 0.99, 0.99), has_bubble=True)
+            if t < 0.65:
+                return _tag(d1_full, DialogueHit("teardrop", "continue_gold.png", 0.99, 0.99), has_bubble=True)
+            if t < 0.80:
+                return _tag(d1_full, DialogueHit("typing", "bubble_quote.png", 0.99, 0.99), has_bubble=True)
+            if t < 0.86:
+                return _tag(
+                    d1_bounced,
+                    DialogueHit("typing", "bubble_quote.png", 0.99, 0.99),
+                    has_bubble=True,
+                    overworld_f=True,
+                )
+            if t < 1.02:
+                return _tag(d1_bounced, DialogueHit("typing", "bubble_quote.png", 0.99, 0.99), has_bubble=True)
+            if t < 1.12:
+                return _tag(
+                    d1_full,
+                    DialogueHit("typing", "bubble_quote.png", 0.99, 0.99),
+                    has_bubble=True,
+                    tab_hud=True,
+                )
+            if t < 1.35:
+                return _tag(bg, None, has_bubble=False, overworld_f=True, tab_hud=True)
+            if t < 1.50:
+                return _tag(d2_partial, DialogueHit("typing", "bubble_quote.png", 0.99, 0.99), has_bubble=True)
+            if t < 1.65:
+                return _tag(d2_full, DialogueHit("teardrop", "continue_gold.png", 0.99, 0.99), has_bubble=True)
+            return _tag(bg, None, has_bubble=False, tab_hud=True)
+
+        exp = object.__new__(Exploration)
+        exp.context = SimpleNamespace(tasker=SimpleNamespace(stopping=False))
+        exp.controller = _FakeController()
+        exp.game_keys = SimpleNamespace(get=lambda name: Binding("key", ord("F") if name == "skip" else 32))
+        exp._input = _FakeAdapter()
+        exp._detector = _AwareDetector()
+        exp._pickup = SimpleNamespace(ready=False)
+        exp._fishing_vision = None
+        exp._food_vision = None
+        exp._tongs_vision = None
+        exp._bug_vision = None
+        exp._rhythm_vision = None
+        exp._cooking_vision = None
+        exp._crafting_vision = None
+        exp._collection_vision = None
+        exp._tool_tab_tpl = None
+        exp._last_frame_size_error = None
+        exp.frame_viewport = None
+        exp._viewport_generation = None
+        exp.log = lambda *_a, **_kw: None
+        exp._foreground_input = lambda: exp._input
+        exp._feature_enabled = lambda node, default=True: node == "MaaPetit_Assist_Dialogue"
+        exp._choice_mode = lambda: "single"
+        exp._choice_blacklist_config = lambda: (True, (), exp_mod.DEFAULT_DIALOGUE_CHOICE_BLACKLIST)
+        exp._input_viewport = lambda: SimpleNamespace(to_capture=lambda x, y: (x, y), frame_size=(1280, 720))
+        exp._is_tab_hud_visible = lambda frame: bool(getattr(frame, "tab_hud", False))
+
+        def _capture():
+            t = round(clock[0], 4)
+            if t >= 1.85:
+                exp.context.tasker.stopping = True
+            return _timeline(t)
+
+        exp._capture_assist = _capture
+
+        with patch.object(exp_mod, "wall_time", _FakeClock), patch.object(exp_mod, "active_session", lambda: None):
+            exp.run_assist()
+
+        self.assertEqual(
+            len(advances),
+            4,
+            f"expected exactly 4 advances (D1 typing+teardrop, D2 typing+teardrop), got {advances}",
+        )
+        self.assertTrue(0.00 <= advances[0] < 0.12, f"unexpected D1 typing advance: {advances}")
+        self.assertTrue(0.52 <= advances[1] < 0.65, f"expected D1 teardrop without waiting-gap F: {advances}")
+        self.assertTrue(1.35 <= advances[2] < 1.50, f"expected D2 typing after latch cleared: {advances}")
+        self.assertTrue(1.50 <= advances[3] < 1.65, f"expected D2 teardrop: {advances}")
 
 
 class TestHudFootprintsAutoClaim(unittest.TestCase):

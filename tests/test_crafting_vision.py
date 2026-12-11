@@ -129,7 +129,6 @@ class TestCraftingVision(unittest.TestCase):
 
     def test_blank_and_invalid_frames_safe(self) -> None:
         for bad in (
-            None,
             np.zeros((100, 100, 3), dtype=np.uint8),
             np.zeros((720, 1280, 3), dtype=np.uint8),
             np.full((720, 1280, 3), 255, dtype=np.uint8),

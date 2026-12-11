@@ -14,6 +14,7 @@ fails initialization.
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 import ctypes
 import importlib.util
 import logging
@@ -23,6 +24,7 @@ import sys
 import threading
 
 import numpy as np
+from maapetit.agent.img_types import F32Array, Frame
 
 
 _LOG = logging.getLogger(__name__)
@@ -137,6 +139,8 @@ def find_onnxruntime_dll(explicit_path: str | Path | None = None) -> Path | None
 
 
 class _OrtApiBase(ctypes.Structure):
+    GetApi: Callable[[int], int | None]
+    GetVersionString: Callable[[], bytes | None]
     _fields_ = [
         ("GetApi", _FUNCTYPE(ctypes.c_void_p, ctypes.c_uint32)),
         ("GetVersionString", _FUNCTYPE(ctypes.c_char_p)),
@@ -165,7 +169,7 @@ class _OrtRuntime:
                 raise OrtCtypesError("OrtGetApiBase returned NULL")
             base = base_ptr.contents
             raw_ver = base.GetVersionString()
-            self.version = raw_ver.decode("utf-8", errors="replace") if raw_ver else "unknown"
+            self.version: str = raw_ver.decode("utf-8", errors="replace") if isinstance(raw_ver, bytes) else "unknown"
 
             api_addr = 0
             for api_ver in _API_VERSIONS_TO_TRY:
@@ -430,11 +434,7 @@ class OrtCtypesSession:
             if name_ptr.value:
                 self._rt.check_status(self._rt.AllocatorFree(self._rt.allocator, name_ptr))
 
-    @property
-    def backend_version(self) -> str:
-        return self._rt.version
-
-    def run(self, blob: np.ndarray) -> np.ndarray:
+    def run(self, blob: Frame) -> F32Array:
         """Execute float32 inference on a contiguous NCHW blob and return a float32 ndarray."""
         arr = np.ascontiguousarray(blob, dtype=np.float32)
         dims = (ctypes.c_int64 * arr.ndim)(*arr.shape)

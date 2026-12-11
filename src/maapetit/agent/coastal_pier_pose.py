@@ -23,6 +23,7 @@ import threading
 import cv2
 import numpy as np
 
+from maapetit.agent.img_types import Frame
 from maapetit.agent.daily.runtime import RESOURCE
 
 
@@ -56,8 +57,8 @@ class PierVoAnchor:
     """Live same-lighting BEV SIFT anchor for frame-to-frame visual odometry bridging."""
 
     pose: PierPose
-    pts: np.ndarray
-    desc: np.ndarray
+    pts: Frame
+    desc: Frame
     hops: int = 0
 
 
@@ -190,11 +191,11 @@ class CoastalPierLocalizer:
 
     def __init__(self, atlas_path: Path = PIER_ATLAS_PATH) -> None:
         self._atlas_path = Path(atlas_path)
-        self._h_ipm: np.ndarray | None = None
+        self._h_ipm: Frame | None = None
         self._p_be: tuple[float, float] = (423.1, 355.7)
         self._bev_size: tuple[int, int] = (980, 540)
-        self._keyframes: list[tuple[str, tuple[float, float, float], np.ndarray, np.ndarray]] = []
-        self._sift = cv2.SIFT_create(nfeatures=950, contrastThreshold=0.015, edgeThreshold=14)
+        self._keyframes: list[tuple[str, tuple[float, float, float], Frame, Frame]] = []
+        self._sift = cv2.SIFT.create(nfeatures=950, contrastThreshold=0.015, edgeThreshold=14)
         self._clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8))
         self._bf = cv2.BFMatcher(cv2.NORM_L2)
         self._lock = threading.Lock()
@@ -229,11 +230,13 @@ class CoastalPierLocalizer:
 
     def _extract_bev_features(
         self,
-        bgr: np.ndarray,
+        bgr: Frame,
         *,
-        ocean_mask: np.ndarray | None = None,
-    ) -> tuple[np.ndarray, np.ndarray | None]:
-        assert self._h_ipm is not None
+        ocean_mask: Frame | None = None,
+    ) -> tuple[Frame, Frame | None]:
+        h_ipm = self._h_ipm
+        if h_ipm is None:
+            return (np.zeros((0, 2), dtype=np.float32), None)
         im = bgr if (bgr.shape[1] == 1280 and bgr.shape[0] == 720) else cv2.resize(bgr, (1280, 720))
         mask = np.full((720, 1280), 255, dtype=np.uint8)
         mask[:92, :180] = 0
@@ -241,7 +244,7 @@ class CoastalPierLocalizer:
         mask[:92, 830:] = 0
         mask[610:, :225] = 0
         mask[515:, 955:] = 0
-        cv2.circle(mask, (640, 415), 78, 0, -1)
+        cv2.circle(mask, (640, 415), 78, (0,), -1)
         if ocean_mask is not None and ocean_mask.size > 0:
             oc = (
                 ocean_mask
@@ -250,21 +253,21 @@ class CoastalPierLocalizer:
             )
             mask[oc > 0] = 0
         bev_w, bev_h = self._bev_size
-        bev = cv2.warpPerspective(im, self._h_ipm, (bev_w, bev_h), flags=cv2.INTER_LINEAR)
-        m_bev = cv2.warpPerspective(mask, self._h_ipm, (bev_w, bev_h), flags=cv2.INTER_NEAREST)
+        bev = cv2.warpPerspective(im, h_ipm, (bev_w, bev_h), flags=cv2.INTER_LINEAR)
+        m_bev = cv2.warpPerspective(mask, h_ipm, (bev_w, bev_h), flags=cv2.INTER_NEAREST)
         m_bev = cv2.erode(m_bev, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
         gray = self._clahe.apply(cv2.cvtColor(bev, cv2.COLOR_BGR2GRAY))
         kps, desc = self._sift.detectAndCompute(gray, m_bev)
         if not kps or desc is None:
             return (np.zeros((0, 2), dtype=np.float32), None)
-        pts = np.float32([k.pt for k in kps])
+        pts = np.asarray([k.pt for k in kps], dtype=np.float32)
         return (pts, np.asarray(desc, dtype=np.float32))
 
     def _match_keyframe(
         self,
-        qpts: np.ndarray,
-        qdesc: np.ndarray,
-        kf: tuple[str, tuple[float, float, float], np.ndarray, np.ndarray],
+        qpts: Frame,
+        qdesc: Frame,
+        kf: tuple[str, tuple[float, float, float], Frame, Frame],
         *,
         min_inliers: int,
     ) -> PierPose | None:
@@ -307,8 +310,8 @@ class CoastalPierLocalizer:
         self,
         *,
         hint_xy: tuple[float, float] | None,
-        ocean_side: str | None,
-    ) -> list[tuple[str, tuple[float, float, float], np.ndarray, np.ndarray]]:
+        ocean_side: str,
+    ) -> list[tuple[str, tuple[float, float, float], Frame, Frame]]:
         if ocean_side == "right":
             ordered = [k for k in self._keyframes if abs(k[1][2]) <= 100.0] or self._keyframes
         elif ocean_side == "left":
@@ -325,8 +328,8 @@ class CoastalPierLocalizer:
 
     def _match_live_vo_anchor(
         self,
-        qpts: np.ndarray,
-        qdesc: np.ndarray,
+        qpts: Frame,
+        qdesc: Frame,
         anchor: PierVoAnchor,
         *,
         min_inliers: int = 12,
@@ -356,11 +359,11 @@ class CoastalPierLocalizer:
 
     def estimate_pose_tracked(
         self,
-        bgr: np.ndarray,
+        bgr: Frame,
         *,
-        ocean_mask: np.ndarray | None = None,
+        ocean_mask: Frame | None = None,
         hint_xy: tuple[float, float] | None = None,
-        ocean_side: str | None = None,
+        ocean_side: str,
         vo_anchor: PierVoAnchor | None = None,
         min_inliers: int = 10,
         vo_min_inliers: int = 12,
@@ -380,7 +383,7 @@ class CoastalPierLocalizer:
            track smoothly against the same-lighting live anchor frame, promoting a new anchor
            only after moving `>= vo_promote_dist_px` or rotating `>= vo_promote_yaw_deg`.
         """
-        if not self.ready or bgr is None or getattr(bgr, "size", 0) == 0:
+        if not self.ready or bgr.size == 0:
             return (None, vo_anchor)
         with self._lock:
             qpts, qdesc = self._extract_bev_features(bgr, ocean_mask=ocean_mask)
@@ -437,17 +440,15 @@ class CoastalPierLocalizer:
 
     def estimate_pose(
         self,
-        bgr: np.ndarray,
+        bgr: Frame,
         *,
-        ocean_mask: np.ndarray | None = None,
         hint_xy: tuple[float, float] | None = None,
-        ocean_side: str | None = None,
+        ocean_side: str,
         min_inliers: int = 10,
     ) -> PierPose | None:
         """Estimate exact player world pose `(x, y, yaw_deg)` in unified wooden-pier coordinates."""
         pose, _ = self.estimate_pose_tracked(
             bgr,
-            ocean_mask=ocean_mask,
             hint_xy=hint_xy,
             ocean_side=ocean_side,
             vo_anchor=None,

@@ -142,7 +142,7 @@ On match, `analyze()` returns `CustomRecognition.AnalyzeResult(box=[x, y, w, h],
 | `resource/model/ocr/det.onnx` | `9,893,172` | MaaFramework ONNX Runtime | PP-OCRv6 small text box detection |
 | `resource/model/ocr/rec.onnx` | `21,146,753` | MaaFramework ONNX Runtime | PP-OCRv6 small text line recognition |
 | `resource/model/ocr/keys.txt` | `93,655` | MaaFramework ONNX Runtime | PP-OCRv6 character vocabulary |
-| `resource/model/fish/fish_det.onnx` | `12,706,973` | `agent/ort_ctypes.py` (`cv2.dnn` fallback) | Fish shadow bounding-box and golden-rim detection |
+| `resource/model/fish/fish_det.onnx` | `12,706,984` | `agent/ort_ctypes.py` (`cv2.dnn` fallback) | Fish shadow bounding-box and golden-rim detection |
 | `resource/model/coastal/coastal_seg.onnx` | `7,650,710` | `agent/ort_ctypes.py` (`cv2.dnn` fallback) | Walkable shoreline vs water segmentation for coastal patrol |
 | `resource/model/coastal/reticle_cls.onnx` | `224,536` | `agent/coastal_ai.py` (`ort_ctypes` / `cv2.dnn`) | Cast landing reticle classification |
 

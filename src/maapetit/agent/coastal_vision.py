@@ -20,12 +20,20 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 import math
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import cv2
 import numpy as np
 
+from maapetit.agent.img_types import Frame, MaskBool
 from maapetit.agent.coastal_ai import get_coastal_segmenter, get_fish_detector, get_reticle_classifier
+from maapetit.agent import debug_hud
 from maapetit.agent.daily.runtime import RESOURCE
+
+if TYPE_CHECKING:
+    from maapetit.agent.daily.runtime import Runtime
+    from maapetit.agent.fishing_vision import FishingVision
+    from maapetit.agent.navigation.controller import ForegroundInput
 
 
 COAST_RED_LINE_ROI = (80, 100, 1120, 480)
@@ -74,31 +82,23 @@ _STATIONARY_SWEEP_DELTAS: tuple[tuple[int, int], ...] = (
 
 @dataclass(frozen=True)
 class CoastlineState:
-    ocean_side: str  # "left" | "right"
     ocean_ratio: float
     ahead_x: float | None
     side_x: float | None
     steer_err_x: float | None  # >0: steer right, <0: steer left
-    ahead_rows: int
-    side_rows: int
     has_ahead_coast: bool
     front_ocean_ratio: float = 0.0  # deep-ocean fraction directly ahead (top-center band)
-    inland_ocean_ratio: float = 0.0  # deep-ocean fraction on the inland half opposite `ocean_side`
+    inland_ocean_ratio: float = 0.0  # deep-ocean fraction on the inland half opposite the active ocean side
 
 
 @dataclass(frozen=True)
 class Contour2DPlan:
     """2D 距离场等高线纯追踪规划结果（以俯视画面角色脚下为原点）。"""
 
-    ocean_side: str
     bearing_deg: float  # [-180, +180]: >0 右转, <0 左转
     preview_bearing_deg: float  # 远处 280px 前瞻弯道偏角（用于提前降速/控奔跑）
     dist_to_lane_px: float  # 角色到等高线巡逻轨的最近欧氏距离（像素）
     player_ocean_dist_px: float  # 角色到最近深海/木码头边界的欧氏距离（像素）
-    target_xy: tuple[float, float]
-    nearest_xy: tuple[float, float]
-    preview_xy: tuple[float, float]
-    arc_ahead_px: float
 
 
 @dataclass(frozen=True)
@@ -163,7 +163,6 @@ COASTAL_CAST_STRATEGY_SPECS: dict[str, CoastalCastStrategySpec] = {
         predictive_lead=True,
     ),
 }
-COASTAL_CAST_STRATEGIES = tuple(COASTAL_CAST_STRATEGY_SPECS.keys())
 
 
 def normalize_coastal_cast_strategy(raw: object) -> str:
@@ -224,13 +223,13 @@ def match_fish_shadow(
 
 
 def reacquire_nearby_fish(
-    runtime,
+    runtime: Runtime,
     target: FishShadow,
-    detect_candidates: Callable[[np.ndarray], Iterable[FishShadow]],
+    detect_candidates: Callable[[Frame], Iterable[FishShadow]],
     *,
-    first_frame: np.ndarray | None = None,
+    first_frame: Frame | None = None,
     search_radius_px: float = 145.0,
-) -> tuple[FishShadow, np.ndarray] | None:
+) -> tuple[FishShadow, Frame] | None:
     """Look for the previous fish in fresh frames from the same spot."""
     for attempt in range(3):
         if attempt:
@@ -252,10 +251,10 @@ class ShoreFeatures:
     """Rotation- and translation-invariant ORB features on static shore scenery."""
 
     keypoints: tuple[cv2.KeyPoint, ...]
-    descriptors: np.ndarray | None
+    descriptors: Frame | None
 
 
-_SHORE_ORB = cv2.ORB_create(nfeatures=500)
+_SHORE_ORB = cv2.ORB.create(nfeatures=500)
 _SHORE_BF = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=False)
 
 
@@ -273,16 +272,16 @@ class CastReticle:
 @dataclass(frozen=True)
 class AimResult:
     status: str  # "hit_cast" | "fallback_cast" | "cancelled" | "stamina" | "stopped"
-    frame: object
+    frame: Frame | None
     drop_xy: tuple[int, int] | None = None
     cancel_reason: str | None = None  # e.g. "on_target_miss", "out_of_range", "no_reticle", "target_lost"
     target_source: str | None = None
     rejected_sources: tuple[str, ...] = ()
-    aim_frame: object = None
+    aim_frame: Frame | None = None
     ring_diag: tuple[float, int, int] | None = None
-    miss_frame: object = None
+    miss_frame: Frame | None = None
     miss_xy: tuple[int, int] | None = None
-    red_frame: object = None
+    red_frame: Frame | None = None
     red_xy: tuple[int, int] | None = None
     target_box: tuple[int, int, int, int] | None = None
     target_conf: float | None = None
@@ -347,6 +346,7 @@ class CoastalAdaptiveTracker:
         self.branch_bias: dict[str, float] = {b: 1.0 for b in ADAPTIVE_FISH_BRANCHES}
         self.hit_count: int = 0
         self.false_positive_count: int = 0
+        self.px_per_deg: float | None = None
         self.verify_reject_streak: int = 0
         self._verify_reject_source: str | None = None
         self.last_activity_at: float | None = None
@@ -362,7 +362,7 @@ class CoastalAdaptiveTracker:
         return self.confirmed_frames >= self.MIN_CONFIRM_FRAMES
 
     @staticmethod
-    def _robust_stats(arr: np.ndarray) -> tuple[float, float]:
+    def _robust_stats(arr: Frame) -> tuple[float, float]:
         med = float(np.median(arr))
         mad = float(np.median(np.abs(arr - med)))
         return med, max(3.0, 1.4826 * mad)
@@ -381,12 +381,12 @@ class CoastalAdaptiveTracker:
 
     def observe_static_ocean(
         self,
-        b: np.ndarray,
-        g: np.ndarray,
-        r: np.ndarray,
-        ss: np.ndarray,
-        vv: np.ndarray,
-        ocean_mask: np.ndarray,
+        b: Frame,
+        g: Frame,
+        r: Frame,
+        ss: Frame,
+        vv: Frame,
+        ocean_mask: Frame,
     ) -> None:
         """Update ocean EMA and reset anchor from a statically confirmed ocean mask."""
         mask_s = ocean_mask[::8, ::8] > 0
@@ -550,7 +550,7 @@ class CoastalAdaptiveTracker:
         aim_res: AimResult,
         *,
         candidate: FishShadow | None = None,
-        now: float | None = None,
+        now: float,
     ) -> str | None:
         """Update per-branch sensitivity from ground-truth reticle `hit_cast` / `on_target_miss`."""
         notes: list[str] = []
@@ -567,9 +567,8 @@ class CoastalAdaptiveTracker:
             self.hit_count += 1
             self.verify_reject_streak = 0
             self._verify_reject_source = None
-            if now is not None:
-                self.last_activity_at = now
-                self.last_relax_at = None
+            self.last_activity_at = now
+            self.last_relax_at = None
             cur_bias = self.branch_bias.get(src, 1.0)
             if cur_bias > 1.0:
                 self.branch_bias[src] = max(1.0, round(cur_bias - 0.04, 4))
@@ -606,7 +605,7 @@ class CoastalAdaptiveTracker:
         return "，".join(parts)
 
 
-def build_hud_mask(h: int, w: int) -> np.ndarray:
+def build_hud_mask(h: int, w: int) -> Frame:
     """Mask static HUD corners in 1280x720 (Esc/top bar, quest tracker, Q/C/Enter, Z/Tab)."""
     hud = np.zeros((h, w), dtype=np.uint8)
     hud[:90, :] = 255
@@ -618,7 +617,7 @@ def build_hud_mask(h: int, w: int) -> np.ndarray:
     return hud
 
 
-def _cast_hud_mask(h: int, w: int) -> np.ndarray:
+def _cast_hud_mask(h: int, w: int) -> Frame:
     """Mask the opaque controls without cutting into water beside them."""
     hud = np.zeros((h, w), dtype=np.uint8)
     hud[:90, :] = 255
@@ -627,19 +626,19 @@ def _cast_hud_mask(h: int, w: int) -> np.ndarray:
     return hud
 
 
-def _fish_hud_mask(bgr: np.ndarray) -> np.ndarray:
+def _fish_hud_mask(bgr: Frame) -> Frame:
     hud = _cast_hud_mask(*bgr.shape[:2])
     quest = bgr[90:318, :420]
     if quest.size:
         # The tracker is drawn over the scene. Mask its warm glyphs and their outlines.
         hsv = cv2.cvtColor(quest, cv2.COLOR_BGR2HSV)
-        glyphs = cv2.inRange(hsv, (13, 30, 155), (45, 255, 255))
+        glyphs = cv2.inRange(hsv, np.array((13, 30, 155), dtype=np.uint8), np.array((45, 255, 255), dtype=np.uint8))
         glyphs[182:, 245:] = 0
         hud[90:318, :420] = cv2.dilate(glyphs, np.ones((5, 7), dtype=np.uint8))
     return hud
 
 
-def whiteness_highpass(bgr: np.ndarray, *, hsv: np.ndarray | None = None) -> np.ndarray:
+def whiteness_highpass(bgr: Frame, *, hsv: Frame | None = None) -> Frame:
     """Extract sharp white outlines invariant to cyan surf waves and deep-water gradients."""
     hsv_arr = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV) if hsv is None else hsv
     v = hsv_arr[:, :, 2].astype(np.float32)
@@ -653,7 +652,7 @@ def whiteness_highpass(bgr: np.ndarray, *, hsv: np.ndarray | None = None) -> np.
     return np.clip(wmap - bg, 0.0, 255.0).astype(np.uint8)
 
 
-def _fast_morph_close(mask: np.ndarray, ksize: int) -> np.ndarray:
+def _fast_morph_close(mask: Frame, ksize: int) -> Frame:
     """Run large elliptical MORPH_CLOSE at 0.5x resolution (~8x faster than full 720p)."""
     h, w = mask.shape[:2]
     if h < 120 or w < 120 or ksize < 15:
@@ -673,18 +672,18 @@ def _fast_morph_close(mask: np.ndarray, ksize: int) -> np.ndarray:
 
 
 def _segment_open_ocean_static(
-    b: np.ndarray,
-    g: np.ndarray,
-    r: np.ndarray,
-    hh: np.ndarray,
-    ss: np.ndarray,
-    vv: np.ndarray,
-    r_ratio: np.ndarray,
+    b: Frame,
+    g: Frame,
+    r: Frame,
+    hh: Frame,
+    ss: Frame,
+    vv: Frame,
+    r_ratio: Frame,
     fh: int,
     fw: int,
-) -> np.ndarray:
+) -> Frame:
     """Static multi-tier coastal ocean segmentation (strict / muted / dusk / bright-dusk / plum)."""
-    def _extract_ocean(seed_mask: np.ndarray, s_min: int, r_cap: float) -> np.ndarray:
+    def _extract_ocean(seed_mask: MaskBool, s_min: int, r_cap: float) -> Frame:
         bg = b - g
         seed_vs = vv[seed_mask]
         seed_bgs = bg[seed_mask]
@@ -828,7 +827,7 @@ def _segment_open_ocean_static(
     # outer deep ocean R/B from ~0.23 nearshore to ~0.26..0.32 offshore while nearshore strict
     # water still exceeds 20k px; allow the muted pass to recover the full deep ocean when it
     # expands the ocean area by >= 2x.
-    def _extend_sunlit_teal_shelf(base_ocean: np.ndarray) -> np.ndarray:
+    def _extend_sunlit_teal_shelf(base_ocean: Frame) -> Frame:
         """Geodesically extend bright sunlit open ocean (median V >= 150) into adjacent smooth
         turquoise/cyan-teal nearshore water where daytime coastal fish swim, stopping cleanly
         before surf foam, sand, grass, and darker overcast/night seagrass reefs."""
@@ -1092,10 +1091,8 @@ def _segment_open_ocean_static(
         num_t, lbl_t, st_t, _ = cv2.connectedComponentsWithStats(teal_seed)
         if num_t > 1:
             teal_ocean = np.zeros_like(teal_seed)
-            vv_hf: np.ndarray | None = None
-            wet_sand_all: np.ndarray | None = None
-            white_foam_all: np.ndarray | None = None
-            hud_t: np.ndarray | None = None
+            vv_hf: Frame | None = None
+            beach_masks: tuple[MaskBool, MaskBool, Frame] | None = None
             for lbl in range(1, num_t):
                 if st_t[lbl, cv2.CC_STAT_AREA] < 18000:
                     continue
@@ -1109,10 +1106,13 @@ def _segment_open_ocean_static(
                     vv_f_t = vv.astype(np.float32)
                     vv_hf = np.abs(vv_f_t - cv2.GaussianBlur(vv_f_t, (0, 0), 2.0))
                 med_hf = float(np.median(vv_hf[cm]))
-                if wet_sand_all is None:
-                    wet_sand_all = (hh >= 6.0) & (hh <= 35.0) & (vv >= 55.0) & ((r - b) >= 15.0)
-                    white_foam_all = (ss <= 55.0) & (vv >= 160.0)
-                    hud_t = build_hud_mask(fh, fw)
+                if beach_masks is None:
+                    beach_masks = (
+                        (hh >= 6.0) & (hh <= 35.0) & (vv >= 55.0) & ((r - b) >= 15.0),
+                        (ss <= 55.0) & (vv >= 160.0),
+                        build_hud_mask(fh, fw),
+                    )
+                wet_sand_all, white_foam_all, hud_t = beach_masks
                 cm_u8 = cm.astype(np.uint8) * 255
                 border_raw = (
                     cv2.dilate(cm_u8, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (31, 31))) > 0
@@ -1153,16 +1153,16 @@ def _segment_open_ocean_static(
 
 
 def _extract_ema_tracked_ocean(
-    b: np.ndarray,
-    g: np.ndarray,
-    r: np.ndarray,
-    hh: np.ndarray,
-    ss: np.ndarray,
-    vv: np.ndarray,
+    b: Frame,
+    g: Frame,
+    r: Frame,
+    hh: Frame,
+    ss: Frame,
+    vv: Frame,
     tracker: CoastalAdaptiveTracker,
     *,
     min_area: int = 22000,
-) -> np.ndarray | None:
+) -> Frame | None:
     """Continuity fallback using the session's confirmed ocean EMA during lighting transitions.
 
     Never overrides successful static tiers; enforces hard anti-surf/anti-sand/anti-grass/
@@ -1226,7 +1226,7 @@ def _extract_ema_tracked_ocean(
     )
     num_e, lbl_e, st_e, _ = cv2.connectedComponentsWithStats(ema_core)
     ema_ocean = np.zeros_like(ema_core)
-    lap_vf: np.ndarray | None = None
+    lap_vf: Frame | None = None
     for lbl in range(1, num_e):
         x, y, bw, bh, area = st_e[lbl]
         if area >= 22000 and (x <= 4 or y <= 4 or x + bw >= fw - 4 or y + bh >= fh - 4):
@@ -1279,11 +1279,11 @@ def _extract_ema_tracked_ocean(
 
 
 def segment_coastal_scene(
-    bgr: np.ndarray,
+    bgr: Frame,
     *,
-    tracker: CoastalAdaptiveTracker | None = None,
+    tracker: CoastalAdaptiveTracker,
     use_ai: bool = True,
-) -> tuple[np.ndarray, np.ndarray | None]:
+) -> tuple[Frame, Frame | None]:
     """Return `(ocean_mask, pier_mask)` using AI coastal segmentation when available.
 
     When `CoastalSegmenterAI` is ready and `use_ai=True`, performs a single lightweight
@@ -1297,18 +1297,17 @@ def segment_coastal_scene(
         if seg_ai is not None:
             res = seg_ai.segment(bgr, ocean_thr=0.50, pier_thr=0.50)
             if res is not None:
-                if tracker is not None:
-                    tracker.last_ocean_mode = "ai_seg" if res.ocean_px >= 15000 else "ai_lost"
+                tracker.last_ocean_mode = "ai_seg" if res.ocean_px >= 15000 else "ai_lost"
                 return res.ocean_mask, res.pier_mask
     return segment_open_ocean(bgr, tracker=tracker, use_ai=False), None
 
 
 def segment_open_ocean(
-    bgr: np.ndarray,
+    bgr: Frame,
     *,
     tracker: CoastalAdaptiveTracker | None = None,
     use_ai: bool = True,
-) -> np.ndarray:
+) -> Frame:
     """Return binary uint8 mask (0/255) of deep fish-bearing ocean water across lighting modes.
 
     Defaults to the bundled ONNX coastal segmentation model (`CoastalSegmenterAI`) when
@@ -1354,10 +1353,9 @@ def segment_open_ocean(
     return ocean
 
 
-def detect_ocean_side(bgr: np.ndarray, ocean_mask: np.ndarray | None = None) -> str | None:
+def detect_ocean_side(bgr: Frame, ocean_mask: Frame) -> str | None:
     """Infer whether deep ocean lies on the `"left"` or `"right"` half of the screen."""
-    ocean = segment_open_ocean(bgr) if ocean_mask is None else ocean_mask
-    band = ocean[110:600, :]
+    band = ocean_mask[110:600, :]
     mid = band.shape[1] // 2
     left_ratio = float(np.mean(band[:, :mid] > 0))
     right_ratio = float(np.mean(band[:, mid:] > 0))
@@ -1369,11 +1367,11 @@ def detect_ocean_side(bgr: np.ndarray, ocean_mask: np.ndarray | None = None) -> 
 
 
 def extend_ocean_with_surf(
-    bgr: np.ndarray,
-    ocean_mask: np.ndarray,
+    bgr: Frame,
+    ocean_mask: Frame,
     *,
-    pier_mask: np.ndarray | None = None,
-) -> np.ndarray:
+    pier_mask: Frame | None = None,
+) -> Frame:
     """Attach connected bright cool-white nearshore surf foam to `ocean_mask` for steering only.
 
     On sunlit beaches (e.g. daytime bright surf), animated white/pale-aqua surf foam can span
@@ -1383,11 +1381,8 @@ def extend_ocean_with_surf(
     keeps coastline steering on walkable sand instead of driving head-first into the water wall.
     """
     if (
-        bgr is None
-        or ocean_mask is None
-        or bgr.size == 0
+        bgr.size == 0
         or ocean_mask.size == 0
-        or not hasattr(cv2, "connectedComponentsWithStats")
         or int(np.count_nonzero(ocean_mask)) < 15000
     ):
         return ocean_mask
@@ -1419,7 +1414,7 @@ def extend_ocean_with_surf(
         pr_s = cv2.resize(pier_mask, (sw, sh), interpolation=cv2.INTER_NEAREST)
         cool_surf[pr_s > 0] = 0
     # Exclude the player avatar silhouette so bright white/cyan outfits never bridge surf inland.
-    cv2.circle(cool_surf, (sw // 2, int(sh * 0.58)), max(12, int(sw * 0.038)), 0, -1)
+    cv2.circle(cool_surf, (sw // 2, int(sh * 0.58)), max(12, int(sw * 0.038)), (0,), -1)
 
     near_oc = cv2.dilate(oc_s, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (33, 33)), iterations=5)
     cand = cv2.bitwise_and(cool_surf, near_oc)
@@ -1437,7 +1432,7 @@ def extend_ocean_with_surf(
 
 
 def _row_shoreline_edge(
-    row: np.ndarray,
+    row: Frame,
     ocean_side: str,
     *,
     center_x: int,
@@ -1485,11 +1480,11 @@ def _row_shoreline_edge(
 
 
 def analyze_coastline(
-    bgr: np.ndarray,
+    bgr: Frame,
     ocean_side: str,
     *,
     desired_offset_px: float = 140.0,
-    ocean_mask: np.ndarray | None = None,
+    ocean_mask: Frame,
 ) -> CoastlineState:
     """Measure the shoreline drop-off boundary and compute pure-pursuit steering error.
 
@@ -1500,7 +1495,7 @@ def analyze_coastline(
     In both orientations, `steer_err_x > 0` means yaw right (`dx > 0`) and
     `steer_err_x < 0` means yaw left (`dx < 0`).
     """
-    ocean = segment_open_ocean(bgr) if ocean_mask is None else ocean_mask
+    ocean = ocean_mask
     fh, fw = ocean.shape[:2]
     ocean_ratio = float(np.mean(ocean[110:600, :] > 0))
     front_band = ocean[110:260, 480:800]
@@ -1549,13 +1544,10 @@ def analyze_coastline(
         steer_err_x = side_x - target_edge_x
 
     return CoastlineState(
-        ocean_side=ocean_side,
         ocean_ratio=ocean_ratio,
         ahead_x=ahead_x,
         side_x=side_x,
         steer_err_x=steer_err_x,
-        ahead_rows=len(ahead_xs),
-        side_rows=len(side_xs),
         has_ahead_coast=len(ahead_xs) >= 4,
         front_ocean_ratio=front_ocean_ratio,
         inland_ocean_ratio=inland_ocean_ratio,
@@ -1563,10 +1555,10 @@ def analyze_coastline(
 
 
 def plan_coastal_contour_2d(
-    ocean_mask: np.ndarray | None,
+    ocean_mask: Frame,
     ocean_side: str,
     *,
-    pier_mask: np.ndarray | None = None,
+    pier_mask: Frame | None = None,
     desired_offset_px: float = 55.0,
     lookahead_px: float = 165.0,
     preview_px: float = 280.0,
@@ -1578,7 +1570,7 @@ def plan_coastal_contour_2d(
     的等高线，按 `ocean_side` 利用距离场梯度确定唯一顺/逆时针巡逻方向，再沿等高线向前量取
     固定弧长的前瞻点：天然统一处理尖峰岬角、圆弧半岛、90° 内凹直角湾与岸边木码头。
     """
-    if ocean_mask is None or getattr(ocean_mask, "ndim", 0) < 2 or ocean_mask.size == 0:
+    if ocean_mask.ndim < 2 or ocean_mask.size == 0:
         return None
     h, w = ocean_mask.shape[:2]
     scale = 0.25
@@ -1607,7 +1599,7 @@ def plan_coastal_contour_2d(
         return None
 
     # 2. 合并木码头障碍并轻微膨胀约 20px，使等高线自然沿码头内陆侧平滑绕过。
-    if pier_mask is not None and getattr(pier_mask, "ndim", 0) >= 2 and pier_mask.size > 0:
+    if pier_mask is not None and pier_mask.ndim >= 2 and pier_mask.size > 0:
         pr_s = cv2.resize((pier_mask > 0).astype(np.uint8) * 255, (sw, sh), interpolation=cv2.INTER_NEAREST)
         num_p, lbl_p, stats_p, _ = cv2.connectedComponentsWithStats(pr_s)
         min_pr_s = max(12, int(round(1200.0 * scale * scale)))
@@ -1629,10 +1621,10 @@ def plan_coastal_contour_2d(
 
     d_target = max(6.0, float(desired_offset_px) * scale)
 
-    def _extract_shore_chains(d_thr: float) -> list[tuple[np.ndarray, bool]]:
+    def _extract_shore_chains(d_thr: float) -> list[tuple[Frame, bool]]:
         safe = (dist >= d_thr).astype(np.uint8) * 255
         cnts, _ = cv2.findContours(safe, cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE)
-        chains: list[tuple[np.ndarray, bool]] = []
+        chains: list[tuple[Frame, bool]] = []
         margin = 3
         for cnt in cnts:
             pts = cnt[:, 0, :]
@@ -1673,7 +1665,7 @@ def plan_coastal_contour_2d(
         chains = long_chains
 
     # 4. 用距离场法向梯度定向每条等高线：确保前行方向始终把深海保持在 `ocean_side`。
-    oriented: list[tuple[np.ndarray, bool]] = []
+    oriented: list[tuple[Frame, bool]] = []
     for pts, is_closed in chains:
         n = len(pts)
         step = max(2, min(6, n // 4))
@@ -1701,7 +1693,7 @@ def plan_coastal_contour_2d(
         oriented.append((pts, is_closed))
 
     # 5. 选取距角色最近的等高线轨道及其垂足点 `i0`。
-    best: tuple[float, int, np.ndarray, bool] | None = None
+    best: tuple[float, int, Frame, bool] | None = None
     for pts, is_closed in oriented:
         d2 = (pts[:, 0] - px_s) ** 2 + (pts[:, 1] - py_s) ** 2
         i0 = int(np.argmin(d2))
@@ -1715,7 +1707,7 @@ def plan_coastal_contour_2d(
     # 离岸较远时适当缩短前瞻弧长，优先拉回贴岸轨道；在轨上时使用完整前瞻弧长平滑过弯。
     eff_look_px = max(95.0, float(lookahead_px) - 0.35 * max(0.0, dist_to_lane_px - 100.0))
 
-    def _march_arc(arc_px: float) -> tuple[float, float, float]:
+    def _march_arc(arc_px: float) -> tuple[float, float]:
         n = len(pts)
         target_s = max(8.0, arc_px * scale)
         acc = 0.0
@@ -1739,36 +1731,29 @@ def plan_coastal_contour_2d(
                 rem = max(0.0, 28.0 - acc)
                 end_x += (tx / norm) * rem
                 end_y += (ty / norm) * rem
-        return end_x / scale, end_y / scale, acc / scale
+        return end_x / scale, end_y / scale
 
-    tx_full, ty_full, arc_ahead_px = _march_arc(eff_look_px)
-    px_far, py_far, _ = _march_arc(max(eff_look_px, float(preview_px)))
-    nx_full = float(pts[i0, 0]) / scale
-    ny_full = float(pts[i0, 1]) / scale
+    tx_full, ty_full = _march_arc(eff_look_px)
+    px_far, py_far = _march_arc(max(eff_look_px, float(preview_px)))
 
     bearing_deg = math.degrees(math.atan2(tx_full - float(player_xy[0]), float(player_xy[1]) - ty_full))
     preview_bearing_deg = math.degrees(math.atan2(px_far - float(player_xy[0]), float(player_xy[1]) - py_far))
 
     return Contour2DPlan(
-        ocean_side=ocean_side,
         bearing_deg=bearing_deg,
         preview_bearing_deg=preview_bearing_deg,
         dist_to_lane_px=dist_to_lane_px,
         player_ocean_dist_px=player_ocean_dist_px,
-        target_xy=(tx_full, ty_full),
-        nearest_xy=(nx_full, ny_full),
-        preview_xy=(px_far, py_far),
-        arc_ahead_px=arc_ahead_px,
     )
 
 
 def _masked_local_means(
-    fields: tuple[np.ndarray, ...],
-    weight: np.ndarray,
+    fields: tuple[Frame, ...],
+    weight: Frame,
     *,
     sigma: float = 30.0,
     scale: int = 4,
-) -> tuple[np.ndarray, ...]:
+) -> tuple[Frame, ...]:
     """Compute smooth masked local Gaussian means for multiple fields sharing one weight mask."""
     h, w = weight.shape[:2]
     sw = max(8, w // scale)
@@ -1779,7 +1764,7 @@ def _masked_local_means(
     den_up = cv2.resize(den, (w, h), interpolation=cv2.INTER_LINEAR)
     valid = den_up > 0.05
     inv_den = np.where(valid, 1.0 / np.maximum(den_up, 1e-4), 0.0)
-    results: list[np.ndarray] = []
+    results: list[Frame] = []
     for field in fields:
         f_small = cv2.resize(field * weight, (sw, sh), interpolation=cv2.INTER_AREA)
         num = cv2.GaussianBlur(f_small, (0, 0), sigmaX=s_small, sigmaY=s_small)
@@ -1789,12 +1774,12 @@ def _masked_local_means(
 
 
 def _masked_local_mean(
-    field: np.ndarray,
-    weight: np.ndarray,
+    field: Frame,
+    weight: Frame,
     *,
     sigma: float = 30.0,
     scale: int = 4,
-) -> np.ndarray:
+) -> Frame:
     """Compute a smooth masked local Gaussian mean via 1/scale downsampling (~10x faster)."""
     return _masked_local_means((field,), weight, sigma=sigma, scale=scale)[0]
 
@@ -1811,9 +1796,9 @@ def _split_reticle_move(dx: int, dy: int, *, max_dy_chunk: int = 260) -> list[tu
 
 
 def _has_nearby_bullseye_beacon(
-    hh: np.ndarray,
-    ss: np.ndarray,
-    vv: np.ndarray,
+    hh: Frame,
+    ss: Frame,
+    vv: Frame,
     cx: float,
     cy: float,
     *,
@@ -1890,14 +1875,14 @@ def _has_nearby_bullseye_beacon(
 
 
 def detect_fish_shadows(
-    bgr: np.ndarray,
+    bgr: Frame,
     *,
-    ocean_mask: np.ndarray | None = None,
+    ocean_mask: Frame | None = None,
     max_y: int = 575,
     player_xy: tuple[float, float] = PLAYER_SCREEN_CENTER,
-    tracker: CoastalAdaptiveTracker | None = None,
+    tracker: CoastalAdaptiveTracker,
     exclude_xy: tuple[float, float] | None = None,
-    pier_mask: np.ndarray | None = None,
+    pier_mask: Frame | None = None,
     use_ai: bool = True,
 ) -> list[FishShadow]:
     """Detect fish shadows, schools, and gold-rimmed fish across all weather/lighting modes.
@@ -1922,8 +1907,8 @@ def detect_fish_shadows(
             # 100% of real shallow-edge fish while rejecting wet-sand beach creatures such as
             # sea urchins, starfish, shells, crabs, and inland traps).
             ocean_gate = ocean if int(np.count_nonzero(ocean)) >= 8000 else np.zeros((h, w), dtype=np.uint8)
-            s_fish = tracker.branch_scale("ai_fish") if tracker is not None else 1.0
-            s_gold = tracker.branch_scale("ai_gold") if tracker is not None else 1.0
+            s_fish = tracker.branch_scale("ai_fish")
+            s_gold = tracker.branch_scale("ai_gold")
             conf_fish = max(0.16, min(0.45, 0.20 * s_fish))
             conf_gold = max(0.20, min(0.55, 0.26 * s_gold))
             ai_hits = fish_ai.detect(
@@ -1972,11 +1957,11 @@ def detect_fish_shadows(
                 )
             return filtered_ai
 
-    s_pri = tracker.branch_scale("primary") if tracker is not None else 1.0
-    s_day = tracker.branch_scale("day_neutral") if tracker is not None else 1.0
-    s_gold = tracker.branch_scale("gold") if tracker is not None else 1.0
-    s_dusk = tracker.branch_scale("dusk_chroma") if tracker is not None else 1.0
-    s_rim = tracker.branch_scale("night_rim") if tracker is not None else 1.0
+    s_pri = tracker.branch_scale("primary")
+    s_day = tracker.branch_scale("day_neutral")
+    s_gold = tracker.branch_scale("gold")
+    s_dusk = tracker.branch_scale("dusk_chroma")
+    s_rim = tracker.branch_scale("night_rim")
     if exclude_xy is not None:
         # Mask the active cast reticle & its outer glow halo during aiming so the bright
         # aiming ring on dark night water is never self-detected as a moving fish shadow.
@@ -1987,7 +1972,7 @@ def detect_fish_shadows(
             0.0,
             0.0,
             360.0,
-            255,
+            (255,),
             -1,
         )
     hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
@@ -2118,7 +2103,7 @@ def detect_fish_shadows(
         by: int,
         bbw: int,
         bbh: int,
-        raw_mask: np.ndarray | None = None,
+        raw_mask: MaskBool | None = None,
     ) -> bool:
         patch = dark_labels[by : by + bbh, bx : bx + bbw]
         nonzero = patch[raw_mask & (patch > 0)] if raw_mask is not None else patch[patch > 0]
@@ -2430,13 +2415,13 @@ def detect_fish_shadows(
     if ocean_r_med >= 0.48 and int(np.count_nonzero(ocean_px)) >= 15000:
         br = b - r
         w_dusk = (ocean_px & (vv >= 30.0) & (vv <= 125.0)).astype(np.float32)
-        if tracker is not None and int(np.count_nonzero(w_dusk)) < 2000:
+        if int(np.count_nonzero(w_dusk)) < 2000:
             w_dusk = ocean_px.astype(np.float32)
         bg_s_d = _masked_local_mean(ss, w_dusk, sigma=30.0)
         bg_br_d = _masked_local_mean(br, w_dusk, sigma=30.0)
         s_boost = ss - bg_s_d
         br_boost = br - bg_br_d
-        dusk_v_cap = 105.0 if tracker is None else max(105.0, min(160.0, ocean_v_med + 12.0))
+        dusk_v_cap = max(105.0, min(160.0, ocean_v_med + 12.0))
 
         search_dusk = (dist_from_shore >= 10.0) & (hud == 0)
         search_dusk[:95, :] = False
@@ -2669,11 +2654,11 @@ def detect_fish_shadows(
 
 
 def coastal_scene_motion(
-    prev: np.ndarray | None,
-    curr: np.ndarray,
+    prev: Frame | None,
+    curr: Frame,
     *,
-    ocean_side: str | None = None,
-    ocean_mask: np.ndarray | None = None,
+    ocean_side: str | None,
+    ocean_mask: Frame | None,
 ) -> float:
     """Measure static-shore scrolling speed in top-down view (immune to surf caustics).
 
@@ -2728,9 +2713,9 @@ def coastal_scene_motion(
 
 
 def extract_shore_features(
-    frame: np.ndarray,
+    frame: Frame,
     *,
-    ocean_mask: np.ndarray | None = None,
+    ocean_mask: Frame,
 ) -> ShoreFeatures:
     """Extract spatially bucketed ORB landmarks from static shore scenery.
 
@@ -2741,8 +2726,7 @@ def extract_shore_features(
     """
     small = cv2.resize(frame, (640, 360), interpolation=cv2.INTER_AREA)
     gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-    ocean = segment_open_ocean(frame) if ocean_mask is None else ocean_mask
-    ocean_s = cv2.resize(ocean, (640, 360), interpolation=cv2.INTER_NEAREST)
+    ocean_s = cv2.resize(ocean_mask, (640, 360), interpolation=cv2.INTER_NEAREST)
     if np.any(ocean_s > 0):
         ocean_s = cv2.dilate(
             ocean_s,
@@ -2761,7 +2745,7 @@ def extract_shore_features(
     mask[300:, :] = 0
     mask[:165, :185] = 0
     mask[235:, 555:] = 0
-    cv2.circle(mask, (320, 205), 75, 0, -1)
+    cv2.circle(mask, (320, 205), 75, (0,), -1)
     kps, desc = _SHORE_ORB.detectAndCompute(gray, mask)
     if not kps or desc is None:
         return ShoreFeatures(keypoints=(), descriptors=None)
@@ -2804,8 +2788,8 @@ def match_shore_progress(
     good = [m[0] for m in raw_matches if len(m) == 2 and m[0].distance < 0.78 * m[1].distance]
     if len(good) < 10:
         return (False, 0, 0.0, 0.0, 0.0)
-    pts1 = np.float32([old.keypoints[m.queryIdx].pt for m in good]).reshape(-1, 1, 2)
-    pts2 = np.float32([curr.keypoints[m.trainIdx].pt for m in good]).reshape(-1, 1, 2)
+    pts1 = np.asarray([old.keypoints[m.queryIdx].pt for m in good], dtype=np.float32).reshape(-1, 1, 2)
+    pts2 = np.asarray([curr.keypoints[m.trainIdx].pt for m in good], dtype=np.float32).reshape(-1, 1, 2)
     M, inliers = cv2.estimateAffinePartial2D(
         pts1,
         pts2,
@@ -2837,29 +2821,17 @@ def match_shore_progress(
     return (True, n_in, dy_1280, dx_1280, angle_deg)
 
 
-def sky_visible_ratio(frame: np.ndarray) -> float:
-    """Return sky pixel fraction in the top band (should be ~0 in full top-down view)."""
-    hsv = cv2.cvtColor(frame[60:220, 140:1140], cv2.COLOR_BGR2HSV)
-    sky = (
-        ((hsv[:, :, 0] >= 94) & (hsv[:, :, 0] <= 116) & (hsv[:, :, 1] >= 40) & (hsv[:, :, 2] >= 165))
-        | ((hsv[:, :, 0] >= 100) & (hsv[:, :, 0] <= 125) & (hsv[:, :, 1] >= 105) & (hsv[:, :, 2] >= 55))
-    )
-    # Exclude deep ocean (S >= 210) so looking at distant ocean isn't mistaken for sky.
-    sky = sky & (hsv[:, :, 1] < 210)
-    return float(np.mean(sky))
-
-
 class CoastalVision:
     """Stateful template-backed detector for coastal cast reticles and coastline cues."""
 
     def __init__(self, image_root: Path = RESOURCE / "image" / "fishing"):
         self._image_root = image_root
-        self._bobber_templates: list[tuple[str, float, np.ndarray]] = []
-        self._bobber_templates_half: list[tuple[str, float, np.ndarray]] = []
+        self._bobber_templates: list[tuple[str, float, Frame]] = []
+        self._bobber_templates_half: list[tuple[str, float, Frame]] = []
         self._last_bobber_scale: float | None = None
         self._load_templates()
 
-    def _load_gray(self, filename: str) -> np.ndarray | None:
+    def _load_gray(self, filename: str) -> Frame | None:
         path = self._image_root / filename
         if not path.is_file():
             return None
@@ -2902,7 +2874,7 @@ class CoastalVision:
 
     def _match_bobber_in_crop(
         self,
-        hp_crop: np.ndarray,
+        hp_crop: Frame,
         ox: int,
         oy: int,
         best: tuple[float, float, int, int] | None = None,
@@ -2940,7 +2912,7 @@ class CoastalVision:
 
     def _classify_bobber_ring(
         self,
-        hsv_roi: np.ndarray,
+        hsv_roi: Frame,
         ox: int,
         oy: int,
         score: float,
@@ -3017,7 +2989,7 @@ class CoastalVision:
 
     def _refine_white_reticle(
         self,
-        bgr: np.ndarray,
+        bgr: Frame,
         hit_ret: CastReticle | None,
         score: float,
         scale: float,
@@ -3082,7 +3054,7 @@ class CoastalVision:
 
     def detect_cast_reticle(
         self,
-        bgr: np.ndarray,
+        bgr: Frame,
         *,
         hint_xy: tuple[int, int] | None = None,
         vertical_scale: float = 1.0,
@@ -3178,7 +3150,7 @@ class CoastalVision:
         min_red_fill = 0.032 if ret_ai is not None else 0.042
         max_red_aspect = 1.68 if ret_ai is not None else 1.55
 
-        def _scan_red_mask(red_mask: np.ndarray, *, require_ai: bool = False) -> tuple[CastReticle | None, bool]:
+        def _scan_red_mask(red_mask: Frame, *, require_ai: bool = False) -> tuple[CastReticle | None, bool]:
             if int(cv2.countNonZero(red_mask)) < min_red_px:
                 return (None, False)
             dil_r = cv2.dilate(red_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
@@ -3302,28 +3274,61 @@ class CoastalVision:
 
 
 def detect_runtime_reticle(
-    coastal: CoastalVision, runtime, frame: np.ndarray, *, hint_xy: tuple[int, int] | None = None,
+    coastal: CoastalVision,
+    runtime: Runtime,
+    frame: Frame,
+    *,
+    hint_xy: tuple[int, int] | None = None,
 ) -> CastReticle | None:
-    scale = getattr(runtime, "capture_vertical_scale", 1.0)
-    if scale != 1.0:
-        return coastal.detect_cast_reticle(frame, hint_xy=hint_xy, vertical_scale=scale)
-    if hint_xy is not None:
-        try:
-            return coastal.detect_cast_reticle(frame, hint_xy=hint_xy)
-        except TypeError:
-            pass
-    return coastal.detect_cast_reticle(frame)
+    scale = runtime.capture_vertical_scale
+    return coastal.detect_cast_reticle(frame, hint_xy=hint_xy, vertical_scale=scale)
 
 
 def _fish_tracking_radius(dt: float) -> float:
     return max(75.0, min(145.0, 55.0 + 180.0 * max(0.0, dt)))
 
 
+@dataclass
+class _ReticleHistory:
+    prev_ret: CastReticle | None = None
+    prev_move: tuple[int, int] | None = None
+
+    def predict_hint(self, gain_x: float, gain_y: float) -> tuple[int, int] | None:
+        ret = self.prev_ret
+        if ret is None or ret.state not in ("hit", "miss"):
+            return None
+        move = self.prev_move
+        if move is not None:
+            return (
+                int(round(ret.cx + move[0] / max(gain_x, 1.0))),
+                int(round(ret.cy + move[1] / max(gain_y, 1.0))),
+            )
+        return (ret.cx, ret.cy)
+
+    def motion_sample(self, curr_ret: CastReticle) -> tuple[int, int, int, int] | None:
+        if self.prev_ret is None or self.prev_move is None:
+            return None
+        return (
+            self.prev_move[0],
+            self.prev_move[1],
+            curr_ret.cx - self.prev_ret.cx,
+            curr_ret.cy - self.prev_ret.cy,
+        )
+
+    def record(self, ret: CastReticle, move: tuple[int, int]) -> None:
+        self.prev_ret = ret
+        self.prev_move = move
+
+    def clear(self) -> None:
+        self.prev_ret = None
+        self.prev_move = None
+
+
 def aim_and_cast_reticle(
-    runtime,
-    adapter,
+    runtime: Runtime,
+    adapter: ForegroundInput,
     coastal: CoastalVision,
-    fishing_vision,
+    fishing_vision: FishingVision,
     *,
     mode: str = "stationary",
     initial_target: FishShadow | None = None,
@@ -3331,10 +3336,10 @@ def aim_and_cast_reticle(
     fallback_hold_s: float = 0.35,
     timeout_s: float = 4.5,
     target_quality: str = "all",
-    fish_detector=None,
+    fish_detector: Callable[[Frame], list[FishShadow]] | None = None,
     cancel_direction: str | None = None,
     tracker: CoastalAdaptiveTracker | None = None,
-    abort_check=None,
+    abort_check: Callable[[Frame, CastReticle | None], str | None] | None = None,
     verify_fish_before_release: bool = False,
     predictive_lead: bool = True,
 ) -> AimResult:
@@ -3392,18 +3397,17 @@ def aim_and_cast_reticle(
     gain_x = 3.2
     gain_y = 3.2
     gain_calibrated = False
-    if tracker is not None:
-        if tracker.reticle_gain_x is not None and 0.5 <= tracker.reticle_gain_x <= 10.0:
-            gain_x = float(tracker.reticle_gain_x)
-            gain_calibrated = True
-        if tracker.reticle_gain_y is not None and 0.5 <= tracker.reticle_gain_y <= 10.0:
-            gain_y = float(tracker.reticle_gain_y)
-            gain_calibrated = True
-    prev_ret: CastReticle | None = None
-    prev_move: tuple[int, int] | None = None
+    active_tracker = tracker if tracker is not None else CoastalAdaptiveTracker()
+    if active_tracker.reticle_gain_x is not None and 0.5 <= active_tracker.reticle_gain_x <= 10.0:
+        gain_x = float(active_tracker.reticle_gain_x)
+        gain_calibrated = True
+    if active_tracker.reticle_gain_y is not None and 0.5 <= active_tracker.reticle_gain_y <= 10.0:
+        gain_y = float(active_tracker.reticle_gain_y)
+        gain_calibrated = True
+    reticle_history = _ReticleHistory()
     last_water_ret: tuple[int, int] | None = None
     drop_xy: tuple[int, int] | None = None
-    cached_ocean: np.ndarray | None = None
+    cached_ocean: Frame | None = None
     best_ring_diag: tuple[float, int, int] = (0.0, 99, 0)
     hit_ring_diag: tuple[float, int, int] | None = None
     last_aim_frame = None
@@ -3430,7 +3434,7 @@ def aim_and_cast_reticle(
     first_live_snap = True
     live_fish_synced = False
     last_frame = runtime.capture()
-    vertical_scale = getattr(runtime, "capture_vertical_scale", 1.0)
+    vertical_scale = runtime.capture_vertical_scale
     gain_y /= vertical_scale
 
     def _reanchor_live_fish(fish: FishShadow) -> None:
@@ -3446,10 +3450,10 @@ def aim_and_cast_reticle(
         micro_probe_active = False
         probe_anchor = None
 
-    def _detect_reticle(img: np.ndarray, hint: tuple[int, int] | None = None) -> CastReticle | None:
+    def _detect_reticle(img: Frame, hint: tuple[int, int] | None = None) -> CastReticle | None:
         return detect_runtime_reticle(coastal, runtime, img, hint_xy=hint)
 
-    def _scan_fish(img: np.ndarray, exclude_xy: tuple[float, float] | None = None) -> list[FishShadow]:
+    def _scan_fish(img: Frame, exclude_xy: tuple[float, float] | None = None) -> list[FishShadow]:
         nonlocal cached_ocean
         if fish_detector is not None:
             fishes = fish_detector(img)
@@ -3457,11 +3461,11 @@ def aim_and_cast_reticle(
                 return [f for f in fishes if abs(f.cx - exclude_xy[0]) > 72.0 or abs(f.cy - exclude_xy[1]) > 50.0]
             return fishes
         if cached_ocean is None:
-            cached_ocean = segment_open_ocean(img, tracker=tracker) if tracker is not None else segment_open_ocean(img)
+            cached_ocean = segment_open_ocean(img, tracker=active_tracker)
         return detect_fish_shadows(
             img,
             ocean_mask=cached_ocean,
-            tracker=tracker,
+            tracker=active_tracker,
             max_y=COASTAL_FISH_MAX_Y if track_coastal_target or verify_fish_before_release else 575,
             exclude_xy=None if track_coastal_target and first_live_snap else exclude_xy,
         )
@@ -3469,7 +3473,8 @@ def aim_and_cast_reticle(
     set_left_hold(adapter, True, allow_background=False)
     try:
         runtime.sleep(max(0.18, min(0.25, fallback_hold_s)))
-        aim_deadline = task_time.monotonic() + timeout_s
+        aim_started_at = task_time.monotonic()
+        aim_deadline = aim_started_at + timeout_s
 
         while task_time.monotonic() < aim_deadline and not runtime.stopped:
             adapter.check()
@@ -3478,15 +3483,7 @@ def aim_and_cast_reticle(
             last_frame = frame
             last_aim_frame = frame
 
-            hint_xy: tuple[int, int] | None = None
-            if prev_ret is not None and prev_ret.state in ("hit", "miss"):
-                if prev_move is not None:
-                    hint_xy = (
-                        int(round(prev_ret.cx + prev_move[0] / max(gain_x, 1.0))),
-                        int(round(prev_ret.cy + prev_move[1] / max(gain_y, 1.0))),
-                    )
-                else:
-                    hint_xy = (prev_ret.cx, prev_ret.cy)
+            hint_xy = reticle_history.predict_hint(gain_x, gain_y)
             ret = _detect_reticle(frame, hint_xy)
             last_ret = ret
             if abort_check is not None:
@@ -3497,6 +3494,19 @@ def aim_and_cast_reticle(
                     break
             if ret is None:
                 missing_ret_streak += 1
+                if debug_hud.is_active():
+                    debug_hud.update_fishing(
+                        phase="aiming",
+                        phase_label="闭环瞄准中",
+                        detail=f"未识别到抛竿指示器 ({missing_ret_streak}/{6 if strict else 3})",
+                        timer_label="瞄准超时",
+                        elapsed_s=max(0.0, now_t - aim_started_at),
+                        timeout_s=timeout_s,
+                        fish_shadow={
+                            "state": "aiming",
+                            "reticle_state": "missing",
+                        },
+                    )
                 # Only run OCR for zero-stamina toast when reticle failed to appear
                 # (keeps the active aiming loop running at ~10-12 FPS instead of ~1.8 FPS).
                 if missing_ret_streak == 2:
@@ -3513,6 +3523,23 @@ def aim_and_cast_reticle(
                 runtime.sleep(0.07)
                 continue
             missing_ret_streak = 0
+            if debug_hud.is_active():
+                debug_hud.update_fishing(
+                    phase="aiming",
+                    phase_label="闭环瞄准中",
+                    detail=f"落点 {ret.state} ({ret.cx},{ret.cy}) cov={getattr(ret, 'coverage', 0.0):.2f} tr={getattr(ret, 'transitions', 0)}",
+                    timer_label="瞄准超时",
+                    elapsed_s=max(0.0, now_t - aim_started_at),
+                    timeout_s=timeout_s,
+                    fish_shadow={
+                        "state": "locked" if ret.state == "hit" else "aiming",
+                        "x": int(round(target_x)) if target_x is not None else None,
+                        "y": int(round(target_y)) if target_y is not None else None,
+                        "reticle_state": str(ret.state),
+                        "reticle_xy": [int(ret.cx), int(ret.cy)],
+                    },
+                    force=ret.state == "hit",
+                )
 
             if ret.state in ("hit", "miss"):
                 last_water_ret = (ret.cx, ret.cy)
@@ -3530,10 +3557,9 @@ def aim_and_cast_reticle(
 
             # Self-calibrate mouse-delta -> screen-pixel gain BEFORE handling solid `hit` so
             # even single-step hits calibrate and persist true gain for subsequent casts.
-            if prev_ret is not None and prev_move is not None:
-                sent_dx, sent_dy = prev_move
-                drx = ret.cx - prev_ret.cx
-                dry = ret.cy - prev_ret.cy
+            motion_sample = reticle_history.motion_sample(ret)
+            if motion_sample is not None:
+                sent_dx, sent_dy, drx, dry = motion_sample
                 updated_gain = False
                 if abs(sent_dx) >= 40 and abs(drx) >= 6:
                     obs_gx = float(sent_dx) / float(drx)
@@ -3547,9 +3573,8 @@ def aim_and_cast_reticle(
                         updated_gain = True
                 if updated_gain:
                     gain_calibrated = True
-                    if tracker is not None:
-                        tracker.reticle_gain_x = round(max(0.5, min(10.0, gain_x)), 4)
-                        tracker.reticle_gain_y = round(max(0.5, min(10.0, gain_y * vertical_scale)), 4)
+                    active_tracker.reticle_gain_x = round(max(0.5, min(10.0, gain_x)), 4)
+                    active_tracker.reticle_gain_y = round(max(0.5, min(10.0, gain_y * vertical_scale)), 4)
 
             # Gate incidental gold-target hits before the final release check. Ordinary casts
             # must not be gated against pre-aim coordinates: holding LMB shifts the camera
@@ -3618,7 +3643,7 @@ def aim_and_cast_reticle(
                             _reanchor_live_fish(nearby)
                             fish_vx = fish_vy = 0.0
                             vel_samples = 0
-                            prev_ret, prev_move = ret, (dx, dy)
+                            reticle_history.record(ret, (dx, dy))
                             relative_camera(runtime.controller, dx, dy)
                             runtime.log(
                                 f"抛竿前收心：鱼影偏离落点中心 {edge_dist:.0f}px，微调一次后重新确认。",
@@ -3649,7 +3674,7 @@ def aim_and_cast_reticle(
                     now_t = last_fish_at
                     runtime.log("抛竿前复核未锁定目标，重新定位鱼影继续瞄准。", detail=True)
                 # Do not calibrate/clamp against a movement from before the recheck.
-                prev_ret, prev_move = None, None
+                reticle_history.clear()
                 if ret is None:
                     runtime.sleep(0.065)
                     continue
@@ -3684,8 +3709,7 @@ def aim_and_cast_reticle(
                         cdx = int(max(-240, min(240, round(edge_dx * step_frac * gain_x))))
                         cdy = int(max(-180, min(180, round(edge_dy * step_frac * gain_y))))
                         if abs(cdx) >= 10 or abs(cdy) >= 10:
-                            prev_ret = ret
-                            prev_move = (cdx, cdy)
+                            reticle_history.record(ret, (cdx, cdy))
                             relative_camera(runtime.controller, cdx, cdy)
                             runtime.sleep(0.065)
                             post = runtime.capture()
@@ -3758,8 +3782,7 @@ def aim_and_cast_reticle(
                     ndx = int(max(-110, min(110, round((aim_tx - ret.cx) * gain_x * 0.75))))
                     ndy = int(max(-85, min(85, round((aim_ty - ret.cy) * gain_y * 0.75))))
                     if abs(ndx) >= 16 or abs(ndy) >= 16:
-                        prev_ret = ret
-                        prev_move = (ndx, ndy)
+                        reticle_history.record(ret, (ndx, ndy))
                         relative_camera(runtime.controller, ndx, ndy)
                         runtime.sleep(0.065)
                         post = runtime.capture()
@@ -3865,9 +3888,10 @@ def aim_and_cast_reticle(
                             vel_samples = 0
                             last_fish_at = now_t
                         else:
+                            tx, ty = target_x, target_y
                             nearest = min(
                                 fishes,
-                                key=lambda f: math.hypot(f.cx - target_x, f.cy - target_y),
+                                key=lambda f: math.hypot(f.cx - tx, f.cy - ty),
                             )
                             dt_f = now_t - last_fish_at
                             max_jump = _fish_tracking_radius(dt_f)
@@ -3926,9 +3950,10 @@ def aim_and_cast_reticle(
                     # Keep tight continuity tracking (<= 75 px) on an already-confirmed gold fish
                     # if its golden rim momentarily flickers out for a single frame, without jumping
                     # to unrelated ordinary fish elsewhere in the ocean.
+                    tx, ty = target_x, target_y
                     nearest_any = min(
                         all_fishes,
-                        key=lambda f: math.hypot(f.cx - target_x, f.cy - target_y),
+                        key=lambda f: math.hypot(f.cx - tx, f.cy - ty),
                     )
                     if math.hypot(nearest_any.cx - target_x, nearest_any.cy - target_y) <= 75.0:
                         dt_f = now_t - last_fish_at
@@ -3964,10 +3989,9 @@ def aim_and_cast_reticle(
                 lead_y = (fish_vy / fish_speed) * lead_dist
 
             # Detect max cast-radius clamping when a large move barely budges the reticle.
-            if prev_ret is not None and prev_move is not None:
-                sent_dx, sent_dy = prev_move
-                drx = ret.cx - prev_ret.cx
-                dry = ret.cy - prev_ret.cy
+            motion_sample = reticle_history.motion_sample(ret)
+            if motion_sample is not None:
+                sent_dx, sent_dy, drx, dry = motion_sample
                 if micro_probe_active:
                     clamped_streak = 0
                     if math.hypot(sent_dx, sent_dy) >= 90.0 and math.hypot(drx, dry) < 6.0:
@@ -4116,8 +4140,7 @@ def aim_and_cast_reticle(
                     if dy == 0 and abs(ey) >= 5.0:
                         dy = 24 if ey > 0 else -24
 
-            prev_ret = ret
-            prev_move = (dx, dy)
+            reticle_history.record(ret, (dx, dy))
             for step_dx, step_dy in _split_reticle_move(dx, dy):
                 relative_camera(runtime.controller, step_dx, step_dy)
             runtime.sleep(_CAST_AIM_STEP_SETTLE_S)
@@ -4128,6 +4151,18 @@ def aim_and_cast_reticle(
         cancelled_on_red = False
         if not hit_cast:
             if strict or abort_triggered:
+                reason_tag = str(cancel_reason or "timeout")
+                debug_hud.update_fishing(
+                    phase="retreating",
+                    phase_label="取消抛竿 · 回拉落点",
+                    detail=f"瞄准未命中 ({reason_tag})，正将落点拖回岸上取消",
+                    clear_timer=True,
+                    fish_shadow={
+                        "state": "retreating",
+                        "retreat_reason": reason_tag,
+                    },
+                    force=True,
+                )
                 if cancel_reason is None:
                     runtime.log(
                         f"闭环瞄准超时未触发实线命中（最佳 cov={best_ring_diag[0]:.2f}, tr={best_ring_diag[1]}, ib={best_ring_diag[2]}），取消本次抛竿。",
@@ -4293,7 +4328,7 @@ def aim_and_cast_reticle(
         if runtime.stopped:
             return AimResult("stopped", chk, drop_xy)
         if not cancelled_on_red:
-            if getattr(fishing_vision, "rod_action_ready", False):
+            if fishing_vision.rod_action_ready:
                 chk = retract_if_line_still_active(runtime, adapter, fishing_vision, chk)
             elif (
                 last_ret is not None

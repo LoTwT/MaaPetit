@@ -1,10 +1,11 @@
+import io
 import os
 from pathlib import Path
 import sys
 
-if sys.stdout and hasattr(sys.stdout, "reconfigure"):
+if isinstance(sys.stdout, io.TextIOWrapper):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-if sys.stderr and hasattr(sys.stderr, "reconfigure"):
+if isinstance(sys.stderr, io.TextIOWrapper):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 from maapetit.paths import app_root
@@ -30,6 +31,7 @@ import maapetit.agent.action.daily_tasks
 import maapetit.agent.action.exploration
 import maapetit.agent.action.fishing
 import maapetit.agent.action.game_key
+import maapetit.agent.action.shop_bulk_buy
 import maapetit.agent.action.start_game
 import maapetit.agent.recognition.ui_template
 

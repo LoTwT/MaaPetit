@@ -16,6 +16,7 @@ import numpy as np
 from maapetit.agent.action import coastal_fishing as cf_mod
 from maapetit.agent import coastal_vision as cv_mod
 from maapetit.agent.game_keys import Binding
+from maapetit.agent.daily.runtime import OCRHit
 from maapetit.agent.navigation import beacon_nav as bn_mod
 from maapetit.agent.navigation import map_return as mr_mod
 from maapetit.agent.navigation.models import NavigationError
@@ -67,14 +68,22 @@ class _FakeSprintAdapter:
     def click_window_key(self, vk: int, seconds: float = 0.04) -> None: self.events.append(("bg_key", (vk, seconds)))
     def _down(self, b: object) -> None: self.events.append(("down", b))
     def _up(self, b: object) -> None: self.events.append(("up", b))
+    def release_key(self, code: int) -> None: self.events.append(("up", Binding("key", code)))
 
 
 class _FakeTurnAdapter:
     def __init__(self) -> None:
-        self.bindings = {"forward": "W", "backward": "S", "left": "A", "right": "D"}
+        self.bindings = {
+            "forward": Binding("key", ord("W")),
+            "backward": Binding("key", ord("S")),
+            "left": Binding("key", ord("A")),
+            "right": Binding("key", ord("D")),
+        }
         self.events: list[tuple[str, object]] = []
 
+    def foreground(self) -> bool: return False
     def release(self) -> None: self.events.append(("release", None))
+    def release_key(self, code: int) -> None: self.events.append(("release_key", code))
     def check(self) -> None: pass
     def _down(self, b: object) -> None: self.events.append(("down", b))
     def _up(self, b: object) -> None: self.events.append(("up", b))
@@ -111,7 +120,7 @@ class TestSprintDetectionAndControl(unittest.TestCase):
 
         # 空帧与小图边界保护。
         self.assertFalse(bn_mod._is_sprinting(np.zeros((100, 100, 3), dtype=np.uint8)))
-        self.assertFalse(cf_mod._safe_is_sprinting(None))
+        self.assertFalse(cf_mod._safe_is_sprinting(np.zeros((0, 0, 3), dtype=np.uint8)))
 
     def test_ensure_patrol_sprint_cooldown_only_blocks_enable_not_brake(self) -> None:
         sig = inspect.signature(cf_mod._ensure_patrol_sprint)
@@ -258,7 +267,8 @@ class TestSmoothTurnStallStreakAndBackoff(unittest.TestCase):
         # 首次卡阻（next_streak==0）：先执行 >=0.45s 运动守护后退，再平滑掉头（close_to_rock=False 不重复退）。
         with patch.object(action, "_walk_guarded", side_effect=_fake_walk), patch.object(action, "_smooth_turn_around", side_effect=_fake_smooth):
             out = action._try_smooth_turn_with_streak(
-                rt, ad, "left", desired_offset_px=45.0, walk_time=20.0, last_turnaround_walk=-999.0, quick_stall_streak=0
+                rt, ad, "left", desired_offset_px=45.0, walk_time=20.0, last_turnaround_walk=-999.0, quick_stall_streak=0,
+                tracker=cf_mod.CoastalAdaptiveTracker(),
             )
         self.assertEqual(out, ("smooth_turned", "right", 0))
         self.assertEqual(order[0][0], "backoff")
@@ -271,7 +281,8 @@ class TestSmoothTurnStallStreakAndBackoff(unittest.TestCase):
         order.clear()
         with patch.object(action, "_walk_guarded", side_effect=_fake_walk), patch.object(action, "_smooth_turn_around", side_effect=_fake_smooth):
             out2 = action._try_smooth_turn_with_streak(
-                rt, ad, "right", desired_offset_px=45.0, walk_time=25.0, last_turnaround_walk=20.0, quick_stall_streak=0
+                rt, ad, "right", desired_offset_px=45.0, walk_time=25.0, last_turnaround_walk=20.0, quick_stall_streak=0,
+                tracker=cf_mod.CoastalAdaptiveTracker(),
             )
         self.assertEqual(out2, ("fallback", "right", 1))
         self.assertEqual(order, [])
@@ -300,6 +311,7 @@ class TestSmoothTurnStallStreakAndBackoff(unittest.TestCase):
             stopped=False,
             controller=object(),
             display_profile=cf_mod.DisplayProfile.WINDOWED,
+            capture_vertical_scale=1.0,
             capture=lambda: frame,
             sleep=_fake_sleep,
             log=lambda *a, **kw: None,
@@ -315,6 +327,8 @@ class TestSmoothTurnStallStreakAndBackoff(unittest.TestCase):
             return SimpleNamespace(
                 ocean_ratio=0.30,
                 front_ocean_ratio=0.05,
+                ahead_x=None,
+                side_x=None,
                 steer_err_x=250.0 if side == "left" else -250.0,
                 has_ahead_coast=True,
                 inland_ocean_ratio=0.0,
@@ -346,9 +360,9 @@ class TestSmoothTurnStallStreakAndBackoff(unittest.TestCase):
             patch.object(cf_mod, "FoodVision", return_value=SimpleNamespace(ready=False)),
             patch.object(cf_mod, "DialogueDetector", return_value=SimpleNamespace(detect=lambda _f: None)),
             patch.object(cf_mod, "CoastalSampleCollector", return_value=MagicMock()),
-            patch.object(cf_mod, "FishingSessionTracker", return_value=SimpleNamespace(finish=lambda *a, **kw: None, fish_rarity={})),
+            patch.object(cf_mod, "FishingSessionTracker", return_value=SimpleNamespace(finish=lambda *a, **kw: None, try_detect_account=lambda *a, **kw: "default", fish_rarity={})),
             patch.object(cf_mod, "ensure_fishing_rod_equipped", return_value=True),
-            patch.object(cf_mod, "dismiss_fishing_blocking_popup", return_value=False),
+            patch.object(cf_mod, "dismiss_fishing_blocking_popup", return_value=(False, None)),
             patch.object(cf_mod, "detect_incoming_call_popup", return_value=None),
             patch.object(cf_mod, "is_map_overlay_frame", return_value=False),
             patch.object(cf_mod, "is_cast_line_active", return_value=False),
@@ -392,7 +406,7 @@ class TestSmoothTurnStallStreakAndBackoff(unittest.TestCase):
             return "stopped"
 
         with patch.object(action, "_walk_guarded", side_effect=_stop_during_back) as m_wg, patch.object(cf_mod, "relative_camera", side_effect=lambda _c, dx, dy: yaws.append(dx)):
-            self.assertEqual(action._smooth_turn_around(rt, ad, "left", desired_offset_px=45.0, close_to_rock=True), ("left", False))
+            self.assertEqual(action._smooth_turn_around(rt, ad, "left", desired_offset_px=45.0, close_to_rock=True, tracker=cf_mod.CoastalAdaptiveTracker()), ("left", False))
         m_wg.assert_called_once()
         self.assertEqual(yaws, [])
 
@@ -402,7 +416,7 @@ class TestSmoothTurnStallStreakAndBackoff(unittest.TestCase):
         rt_live = SimpleNamespace(stopped=False)
         with patch.object(action, "_walk_guarded", side_effect=NavigationError("focus lost")):
             with self.assertRaises(NavigationError):
-                action._backoff_before_smooth_turn(rt_live, ad_err, "left", duration_s=0.48)
+                action._backoff_before_smooth_turn(rt_live, ad_err, "left", duration_s=0.48, tracker=cf_mod.CoastalAdaptiveTracker())
         self.assertEqual(released, [83])
 
 
@@ -455,7 +469,7 @@ class TestSmoothTurnUnwindAndVerify(unittest.TestCase):
             patch.object(cf_mod, "extend_ocean_with_surf", side_effect=lambda _f, oc, **_kw: oc),
             patch.object(cf_mod, "analyze_coastline", return_value=SimpleNamespace(has_ahead_coast=False, steer_err_x=None, inland_ocean_ratio=0.0)),
         ):
-            side, ok = action._smooth_turn_around(rt, _FakeTurnAdapter(), "left", desired_offset_px=45.0, config=cfg, step_sleep_s=0.0)
+            side, ok = action._smooth_turn_around(rt, _FakeTurnAdapter(), "left", desired_offset_px=45.0, config=cfg, step_sleep_s=0.0, tracker=cf_mod.CoastalAdaptiveTracker())
         self.assertEqual((side, ok), ("left", False))
         self.assertLess(action._last_smooth_turn_net_yaw_dx, 0)
         self.assertEqual(sum(yaw_log), 0)
@@ -473,10 +487,14 @@ class TestSmoothTurnUnwindAndVerify(unittest.TestCase):
             patch.object(cf_mod, "segment_coastal_scene", side_effect=_seg_low_post),
             patch.object(cf_mod, "extend_ocean_with_surf", side_effect=lambda _f, oc, **_kw: oc),
             patch.object(cf_mod, "detect_ocean_side", return_value="right"),
-            patch.object(cf_mod, "analyze_coastline", return_value=SimpleNamespace(has_ahead_coast=True, steer_err_x=15.0, inland_ocean_ratio=0.0)),
+            patch.object(
+                cf_mod,
+                "analyze_coastline",
+                return_value=SimpleNamespace(ocean_ratio=0.25, has_ahead_coast=True, steer_err_x=15.0, inland_ocean_ratio=0.0),
+            ),
             patch.object(action, "_pitch_to_top_down"),
         ):
-            side2, ok2 = action._smooth_turn_around(rt, _FakeTurnAdapter(), "left", desired_offset_px=45.0, config=cfg, step_sleep_s=0.0)
+            side2, ok2 = action._smooth_turn_around(rt, _FakeTurnAdapter(), "left", desired_offset_px=45.0, config=cfg, step_sleep_s=0.0, tracker=cf_mod.CoastalAdaptiveTracker())
         self.assertEqual((side2, ok2), ("left", False))
         self.assertEqual(sum(yaw_log), 0)
 
@@ -493,10 +511,14 @@ class TestSmoothTurnUnwindAndVerify(unittest.TestCase):
             patch.object(cf_mod, "segment_coastal_scene", return_value=(empty_oc, empty_oc)),
             patch.object(cf_mod, "extend_ocean_with_surf", side_effect=_ext_surf),
             patch.object(cf_mod, "detect_ocean_side", return_value="right"),
-            patch.object(cf_mod, "analyze_coastline", return_value=SimpleNamespace(has_ahead_coast=True, steer_err_x=10.0, inland_ocean_ratio=0.0)),
+            patch.object(
+                cf_mod,
+                "analyze_coastline",
+                return_value=SimpleNamespace(ocean_ratio=0.25, has_ahead_coast=True, steer_err_x=10.0, inland_ocean_ratio=0.0),
+            ),
             patch.object(action, "_pitch_to_top_down"),
         ):
-            side3, ok3 = action._smooth_turn_around(rt, _FakeTurnAdapter(), "left", desired_offset_px=45.0, config=cfg, step_sleep_s=0.0)
+            side3, ok3 = action._smooth_turn_around(rt, _FakeTurnAdapter(), "left", desired_offset_px=45.0, config=cfg, step_sleep_s=0.0, tracker=cf_mod.CoastalAdaptiveTracker())
         self.assertEqual((side3, ok3), ("right", True))
         self.assertGreaterEqual(surf_calls["n"], 2)  # 观测 + 压俯角复核均调用了 extend_ocean_with_surf
         self.assertEqual(sum(yaw_log), action._last_smooth_turn_net_yaw_dx)
@@ -513,9 +535,9 @@ class TestSmoothTurnUnwindAndVerify(unittest.TestCase):
         rt = SimpleNamespace(stopped=False, controller=object(), capture=lambda: frame, sleep=lambda _s: None, log=lambda *a, **kw: None)
 
         bad_cases = (
-            ("no_ahead_coast", good_oc, SimpleNamespace(has_ahead_coast=False, steer_err_x=10.0, inland_ocean_ratio=0.0)),
-            ("high_inland_ratio", good_oc, SimpleNamespace(has_ahead_coast=True, steer_err_x=10.0, inland_ocean_ratio=cfg.max_inland_ocean_ratio)),
-            ("high_ahead_water", wide_ahead_oc, SimpleNamespace(has_ahead_coast=True, steer_err_x=10.0, inland_ocean_ratio=0.0)),
+            ("no_ahead_coast", good_oc, SimpleNamespace(ocean_ratio=0.25, has_ahead_coast=False, steer_err_x=10.0, inland_ocean_ratio=0.0)),
+            ("high_inland_ratio", good_oc, SimpleNamespace(ocean_ratio=0.25, has_ahead_coast=True, steer_err_x=10.0, inland_ocean_ratio=cfg.max_inland_ocean_ratio)),
+            ("high_ahead_water", wide_ahead_oc, SimpleNamespace(ocean_ratio=0.25, has_ahead_coast=True, steer_err_x=10.0, inland_ocean_ratio=0.0)),
             ("far_inland_err", good_oc, SimpleNamespace(has_ahead_coast=True, steer_err_x=-302.0, inland_ocean_ratio=0.0, ocean_ratio=0.045)),
         )
         for tag, post_oc, post_coast in bad_cases:
@@ -539,7 +561,7 @@ class TestSmoothTurnUnwindAndVerify(unittest.TestCase):
                 patch.object(cf_mod, "analyze_coastline", side_effect=_ana),
                 patch.object(action, "_pitch_to_top_down"),
             ):
-                side, ok = action._smooth_turn_around(rt, _FakeTurnAdapter(), "left", desired_offset_px=45.0, config=cfg, step_sleep_s=0.0)
+                side, ok = action._smooth_turn_around(rt, _FakeTurnAdapter(), "left", desired_offset_px=45.0, config=cfg, step_sleep_s=0.0, tracker=cf_mod.CoastalAdaptiveTracker())
             self.assertEqual((side, ok), ("left", False), tag)
             self.assertGreaterEqual(ana_n["n"], 2, tag)
             self.assertEqual(sum(yaw_log), 0, tag)
@@ -553,7 +575,7 @@ class TestMapReturnAndCancelTracking(unittest.TestCase):
         _draw_map_arrow(base_map, 520, 290)
         keys: list[int] = []; clicks: list[tuple[int, int]] = []
         is_open = lambda kw, roi=None, frame=None: (950, 40) if ("区域负荷" in str(kw) or "友邻" in str(kw)) else None
-        rt = SimpleNamespace(stopped=False, capture=lambda: base_map, find_text=is_open, press_key=lambda k, post_delay=0.0: keys.append(k), click=lambda x, y, post_delay=0.0: clicks.append((x, y)), ocr=lambda roi=None, frame=None: (), log=lambda *a, **kw: None)
+        rt = SimpleNamespace(stopped=False, capture=lambda: base_map, find_text=is_open, press_key=lambda k, post_delay=0.0: keys.append(k), click=lambda x, y, post_delay=0.0: clicks.append((x, y)), swipe=lambda *a, **kw: False, ocr=lambda roi=None, frame=None: (), log=lambda *a, **kw: None)
         with patch.object(bn_mod, "open_map", return_value=True):
             res = mr_mod.locate_player_on_map_4way(rt)
         self.assertTrue(res["found"] and res["map_open"] and res["frame"] is not None)
@@ -640,7 +662,8 @@ class TestMapReturnAndCancelTracking(unittest.TestCase):
         dummy = np.zeros((720, 1280, 3), dtype=np.uint8)
         def _find_text(kw, roi=None, frame=None):
             if roi in (bn_mod.MAP_HEADER_ROI, bn_mod.MAP_TABS_ROI): return (950, 40) if map_state["open"] else None
-            if roi == bn_mod.MAP_TRACK_BTN_ROI and "取消寻找" in str(kw) and not map_state["canceled"]: return (1135, 527)
+            if roi == bn_mod.MAP_TRACK_BTN_ROI and "取消寻找" in str(kw) and not map_state["canceled"]:
+                return OCRHit("取消寻找", (1105, 513, 60, 28), 0.98)
             return None
         def _click(x: int, y: int, post_delay: float = 0.0) -> None:
             clicked.append((x, y))
@@ -648,7 +671,7 @@ class TestMapReturnAndCancelTracking(unittest.TestCase):
         def _press(k: int, post_delay: float = 0.0) -> None:
             pressed.append(k)
             if k == bn_mod.VK_M: map_state["open"] = False
-        rt_c = SimpleNamespace(stopped=False, capture=lambda: dummy, find_text=_find_text, click=_click, press_key=_press)
+        rt_c = SimpleNamespace(stopped=False, capture=lambda: dummy, find_text=_find_text, click=_click, click_text=lambda *a, **kw: None, press_key=_press)
         self.assertTrue(bn_mod.cancel_map_tracking(rt_c, target_name="艾莎莎尼", map_already_open=True))
         self.assertTrue(map_state["canceled"] and bn_mod.VK_M in pressed and (1135, 527) in clicked)
 
@@ -721,19 +744,25 @@ class TestMapReturnAndCancelTracking(unittest.TestCase):
             stopped=False,
             controller=object(),
             display_profile=cf_mod.DisplayProfile.WINDOWED,
+            capture_vertical_scale=1.0,
             capture=lambda: blank,
             sleep=lambda _s: None,
+            ocr=lambda *_a, **_kw: (),
             log=lambda msg, **_kw: logs.append(str(msg)),
             _foreground_input=lambda: _FakeTurnAdapter(),
         )
         fake_argv = SimpleNamespace(node_name="coastal_fishing", custom_action_param=json.dumps({}))
         with (
             patch.object(cf_mod, "Runtime", return_value=fake_rt),
-            patch.object(cf_mod, "FishingVision", return_value=SimpleNamespace(bite_ready=True)),
+            patch.object(
+                cf_mod,
+                "FishingVision",
+                return_value=SimpleNamespace(bite_ready=True, tool_tab_ready=False, rod_action_ready=False),
+            ),
             patch.object(cf_mod, "CoastalVision", return_value=SimpleNamespace(reticle_ready=True)),
             patch.object(cf_mod, "FoodVision", return_value=SimpleNamespace(ready=False)),
             patch.object(cf_mod, "CoastalSampleCollector", return_value=MagicMock()),
-            patch.object(cf_mod, "FishingSessionTracker", return_value=SimpleNamespace(finish=lambda *a, **kw: None, fish_rarity={})),
+            patch.object(cf_mod, "FishingSessionTracker", return_value=SimpleNamespace(finish=lambda *a, **kw: None, try_detect_account=lambda *a, **kw: "default", fish_rarity={})),
             patch.object(cf_mod, "ensure_fishing_rod_equipped", return_value=True),
             patch.object(action, "_pitch_to_top_down"),
             patch.object(cf_mod, "relative_camera"),
@@ -754,7 +783,7 @@ class TestMapReturnAndCancelTracking(unittest.TestCase):
             patch.object(cf_mod, "segment_coastal_scene", return_value=(empty_oc, empty_oc)),
             patch.object(cf_mod, "return_to_coast_via_map", return_value=("right", True, "小渔")) as m_ret,
         ):
-            side, rec_ok = action._reacquire_lost_coast(rt_mid, _FakeTurnAdapter(), "left", desired_offset_px=45.0, allow_map_return=True)
+            side, rec_ok = action._reacquire_lost_coast(rt_mid, _FakeTurnAdapter(), "left", desired_offset_px=45.0, allow_map_return=True, tracker=cf_mod.CoastalAdaptiveTracker())
         self.assertEqual((side, rec_ok), ("right", True))
         m_ret.assert_called_once()
         self.assertEqual(action._cached_player_name, "小渔")
@@ -765,7 +794,7 @@ class TestMapReturnAndCancelTracking(unittest.TestCase):
             patch.object(cf_mod, "return_to_coast_via_map") as m_skip,
         ):
             self.assertEqual(
-                action._reacquire_lost_coast(rt_mid, _FakeTurnAdapter(), "left", desired_offset_px=45.0, allow_map_return=False),
+                action._reacquire_lost_coast(rt_mid, _FakeTurnAdapter(), "left", desired_offset_px=45.0, allow_map_return=False, tracker=cf_mod.CoastalAdaptiveTracker()),
                 (None, False),
             )
             m_skip.assert_not_called()
@@ -876,7 +905,7 @@ class TestMapReturnAndCancelTracking(unittest.TestCase):
             if roi in (bn_mod.MAP_HEADER_ROI, bn_mod.MAP_TABS_ROI):
                 return (950, 40) if st["open"] else None
             if roi == bn_mod.MAP_TRACK_BTN_ROI and "取消寻找" in str(kw) and st["sel_x"] == bn_mod.MAP_PORTRAIT_XS[1] and not st["canceled"]:
-                return (1135, 527)
+                return OCRHit("取消寻找", (1105, 513, 60, 28), 0.98)
             return None  # MAP_SELECTED_NAME_ROI 故意漏字返 None
 
         def _ck(x: int, y: int, post_delay: float = 0.0) -> None:
@@ -885,6 +914,7 @@ class TestMapReturnAndCancelTracking(unittest.TestCase):
 
         rt = SimpleNamespace(
             stopped=False, capture=lambda: frame, find_text=_ft, click=_ck,
+            click_text=lambda *a, **kw: None,
             press_key=lambda k, post_delay=0.0: st.__setitem__("open", False) if k == bn_mod.VK_M else None,
             log=lambda *a, **kw: None,
         )
@@ -897,6 +927,7 @@ class TestMapReturnAndCancelTracking(unittest.TestCase):
             stopped=False, capture=lambda: np.zeros((720, 1280, 3), dtype=np.uint8),
             find_text=lambda kw, roi=None, frame=None: (1135, 527) if roi == bn_mod.MAP_TRACK_BTN_ROI else None,
             click=lambda *a, **kw: None,
+            click_text=lambda *a, **kw: None,
         )
         with (
             patch.object(bn_mod, "_load_bgr", return_value=np.zeros((20, 20, 3), dtype=np.uint8)),
@@ -907,6 +938,7 @@ class TestMapReturnAndCancelTracking(unittest.TestCase):
         # 3) start_map_tracking 点击追踪后关图失败 -> 必调 cancel_map_tracking 清理青色信标并返 False。
         rt_cf = SimpleNamespace(
             stopped=False, capture=lambda: frame, click=lambda *a, **kw: None,
+            click_text=lambda *a, **kw: None,
             press_key=lambda *a, **kw: None, log=lambda *a, **kw: None,
             find_text=lambda kw, roi=None, frame=None: (950, 40) if roi == bn_mod.MAP_HEADER_ROI else None,
         )

@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 from datetime import datetime
-from pathlib import Path
 import re
+from typing import Any
 
 from maa.custom_action import CustomAction
 
@@ -25,7 +25,7 @@ from maapetit.paths import app_root
 ROOT = app_root()
 
 
-def _selected_modules(params: dict) -> list[str]:
+def _selected_modules(params: dict[str, Any]) -> list[str]:
     explicit = params.get("modules")
     if isinstance(explicit, dict):
         return [mid for mid in DEFAULT_MODULE_ORDER if explicit.get(mid, False)]
@@ -53,8 +53,7 @@ class DailyRoutineAction(CustomAction):
             runtime.log("未勾选任何日常子模块，已结束。")
             return True
 
-        frame = runtime.capture()
-        if check_main_ui and frame is not None:
+        if check_main_ui:
             if runtime.ui.ensure_main_hud():
                 runtime.log("已确认游戏处于主界面 HUD。")
             else:

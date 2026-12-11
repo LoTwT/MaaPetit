@@ -27,6 +27,8 @@ class _FakeHit:
 
 
 class _FakeRuntime:
+    capture_vertical_scale = 1.0
+
     def __init__(self, responses: dict[tuple[int, int, int, int], list[_FakeHit]], live_frame=None):
         self.responses = responses
         self.live_frame = live_frame
@@ -72,7 +74,7 @@ class CatchDialogueTests(unittest.TestCase):
                     capture=lambda: next(captured),
                     press_key=lambda key, **_kw: skips.append(key),
                 )
-                vision = SimpleNamespace(tool_tab_ready=True, is_tool_visible=lambda frame: frame is idle)
+                vision = SimpleNamespace(tool_tab_ready=True, rod_action_ready=False, is_tool_visible=lambda frame: frame is idle)
                 detect_dialogue = lambda frame: SimpleNamespace(kind="teardrop") if frame in text_by_frame else None
                 counts = Counter()
                 info = fv_mod.finish_catch_dialogue(
@@ -86,7 +88,10 @@ class CatchDialogueTests(unittest.TestCase):
                 self.assertEqual(skips, ["skip"] * 3)
 
     def test_waits_for_typing_before_advancing_the_first_page(self) -> None:
-        first, complete, idle = [object() for _ in range(3)]
+        first = np.zeros((720, 1280, 3), dtype=np.uint8)
+        complete = first.copy()
+        complete[580:620, 450:550] = 220
+        idle = np.zeros((720, 1280, 3), dtype=np.uint8)
         captured = iter((complete, idle))
         events = []
         def capture():
@@ -100,10 +105,10 @@ class CatchDialogueTests(unittest.TestCase):
             return [_FakeHit("焕 彩 个体", (470, 598, 210, 28), 0.96)]
 
         runtime = SimpleNamespace(
-            stopped=False, ocr=ocr, sleep=lambda _s: events.append("wait"), capture=capture,
+            stopped=False, capture_vertical_scale=1.0, ocr=ocr, sleep=lambda _s: events.append("wait"), capture=capture,
             press_key=lambda *_a, **_kw: events.append("skip"),
         )
-        vision = SimpleNamespace(tool_tab_ready=True, is_tool_visible=lambda frame: frame is idle)
+        vision = SimpleNamespace(tool_tab_ready=True, rod_action_ready=False, is_tool_visible=lambda frame: frame is idle)
         def detect_dialogue(frame):
             if frame is idle:
                 return None
@@ -114,31 +119,38 @@ class CatchDialogueTests(unittest.TestCase):
         self.assertEqual(events, ["wait", "frame", "read", "skip", "frame"])
 
     def test_mid_typing_radiant_prefix_waits_or_recovers_real_species_from_later_frame(self) -> None:
-        typing_frames = [object() for _ in range(6)]
-        complete = object()
-        idle = object()
+        typing_frames = []
+        for idx in range(6):
+            fr = np.zeros((720, 1280, 3), dtype=np.uint8)
+            fr[580:620, 440 + idx * 40 : 480 + idx * 40] = 220
+            typing_frames.append(fr)
+        typing_ids = {id(f) for f in typing_frames}
+        complete = np.zeros((720, 1280, 3), dtype=np.uint8)
+        complete[580:620, 440:780] = 220
+        idle = np.zeros((720, 1280, 3), dtype=np.uint8)
         captured = iter((*typing_frames[1:], complete, idle))
         ocr_text = {
-            typing_frames[-1]: ["呼、哈……更好的生态让生物焕发了新光彩！", "钓到了难得一见的"],
-            complete: ["呼、哈……更好的生态让生物焕发了新光彩！", "钓到了难得一见的月亮鱼的焕彩个体！"],
+            id(typing_frames[-1]): ["呼、哈……更好的生态让生物焕发了新光彩！", "钓到了难得一见的"],
+            id(complete): ["呼、哈……更好的生态让生物焕发了新光彩！", "钓到了难得一见的月亮鱼的焕彩个体！"],
         }
 
         def ocr(*, roi, frame):
             del roi
-            return [_FakeHit(t, (430, 560 + i * 34, 380, 26), 0.98) for i, t in enumerate(ocr_text[frame])]
+            return [_FakeHit(t, (430, 560 + i * 34, 380, 26), 0.98) for i, t in enumerate(ocr_text[id(frame)])]
 
         runtime = SimpleNamespace(
             stopped=False,
+            capture_vertical_scale=1.0,
             ocr=ocr,
             sleep=lambda _s: None,
             capture=lambda: next(captured),
             press_key=lambda *_a, **_kw: None,
         )
-        vision = SimpleNamespace(tool_tab_ready=True, is_tool_visible=lambda frame: frame is idle)
+        vision = SimpleNamespace(tool_tab_ready=True, rod_action_ready=False, is_tool_visible=lambda frame: frame is idle)
         detect_dialogue = lambda frame: (
             None
             if frame is idle
-            else SimpleNamespace(kind="typing" if frame in typing_frames else "teardrop")
+            else SimpleNamespace(kind="typing" if id(frame) in typing_ids else "teardrop")
         )
         counts = Counter()
         info = fv_mod.finish_catch_dialogue(
@@ -161,7 +173,12 @@ class CatchDialogueTests(unittest.TestCase):
         f3, f4, f5 = f2.copy(), f2.copy(), f2.copy()
         captures = iter((f1, f2, f3, f4, f5))
         sleeps = []
-        rt = SimpleNamespace(stopped=False, sleep=lambda s: sleeps.append(s), capture=lambda: next(captures))
+        rt = SimpleNamespace(
+            stopped=False,
+            capture_vertical_scale=1.0,
+            sleep=lambda s: sleeps.append(s),
+            capture=lambda: next(captures),
+        )
         settled, hit = fv_mod.wait_for_catch_dialogue_settle(
             rt,
             lambda _fr: SimpleNamespace(kind="typing"),
@@ -175,7 +192,12 @@ class CatchDialogueTests(unittest.TestCase):
         # 2. If the dialogue vanishes mid-wait, preserve the last frame that still contained the bubble.
         gone = np.zeros((720, 1280, 3), dtype=np.uint8)
         captures2 = iter((f1, gone))
-        rt2 = SimpleNamespace(stopped=False, sleep=lambda _s: None, capture=lambda: next(captures2))
+        rt2 = SimpleNamespace(
+            stopped=False,
+            capture_vertical_scale=1.0,
+            sleep=lambda _s: None,
+            capture=lambda: next(captures2),
+        )
         settled2, hit2 = fv_mod.wait_for_catch_dialogue_settle(
             rt2,
             lambda fr: None if fr is gone else SimpleNamespace(kind="typing"),
@@ -188,20 +210,20 @@ class CatchDialogueTests(unittest.TestCase):
 class CatchOcrFilteringTests(unittest.TestCase):
     def test_extract_catch_name_rejects_single_char_water_noise(self) -> None:
         for noisy in ("一", "二", "心", "福", "中", "1K", "CH", "00"):
-            self.assertIsNone(fv_mod.extract_catch_name([noisy]))
-        self.assertEqual(fv_mod.extract_catch_name(["红衫鱼"]), "红衫鱼")
-        self.assertEqual(fv_mod.extract_catch_name(["沙丁鱼"]), "沙丁鱼")
-        self.assertEqual(fv_mod.extract_catch_name(["花鳉 ×1"]), "花鳉")
+            self.assertIsNone(fv_mod.extract_catch_info([noisy]).name)
+        self.assertEqual(fv_mod.extract_catch_info(["红衫鱼"]).name, "红衫鱼")
+        self.assertEqual(fv_mod.extract_catch_info(["沙丁鱼"]).name, "沙丁鱼")
+        self.assertEqual(fv_mod.extract_catch_info(["花鳉 ×1"]).name, "花鳉")
         self.assertEqual(
-            fv_mod.extract_catch_name(["钓到了「红鲤鱼」！"], dialogue_only=True),
+            fv_mod.extract_catch_info(["钓到了「红鲤鱼」！"], dialogue_only=True).name,
             "红鲤鱼",
         )
 
     def test_extract_catch_name_filters_left_hud_tracker_and_prefers_known_fish(self) -> None:
-        self.assertIsNone(fv_mod.extract_catch_name(["显示布景提示"]))
-        self.assertIsNone(fv_mod.extract_catch_name(["户外餐厅地 (13%)", "显示布景提示"]))
+        self.assertIsNone(fv_mod.extract_catch_info(["显示布景提示"]).name)
+        self.assertIsNone(fv_mod.extract_catch_info(["户外餐厅地 (13%)", "显示布景提示"]).name)
         self.assertEqual(
-            fv_mod.extract_catch_name(["户外餐厅地", "显示布景提示", "蓝带荷包鱼"]),
+            fv_mod.extract_catch_info(["户外餐厅地", "显示布景提示", "蓝带荷包鱼"]).name,
             "蓝带荷包鱼",
         )
 
@@ -225,7 +247,7 @@ class CatchOcrFilteringTests(unittest.TestCase):
             },
             live_frame=dummy_frame,
         )
-        name = fv_mod.recognize_catch_name(rt, toast_frames=(dummy_frame,), live_fallback=True)
+        name = fv_mod.recognize_catch_info(rt, toast_frames=(dummy_frame,), live_fallback=True).name
         self.assertEqual(name, "沙丁鱼")
         self.assertEqual(rt.capture_calls, 0)
 
@@ -239,7 +261,7 @@ class CatchOcrFilteringTests(unittest.TestCase):
                 ],
             },
         )
-        name = fv_mod.recognize_catch_name(rt, toast_frames=(dummy_frame,), live_fallback=False)
+        name = fv_mod.recognize_catch_info(rt, toast_frames=(dummy_frame,), live_fallback=False).name
         self.assertEqual(name, "红衫鱼")
 
     def test_extract_catch_info_descriptive_and_radiant_dialogues(self) -> None:
@@ -391,7 +413,7 @@ class CatchOcrFilteringTests(unittest.TestCase):
             ("吳郭魚", "罗非鱼"),
         ):
             with self.subTest(alias=raw):
-                self.assertEqual(fv_mod.extract_catch_name([raw]), canonical)
+                self.assertEqual(fv_mod.extract_catch_info([raw]).name, canonical)
         self.assertEqual(fr_mod.lookup_species_rarity("金黄突额隆头鱼"), "gold")
 
         # Unique OCR-clipped fragments resolve cleanly; ambiguous ones stay None unless rarity disambiguates.
@@ -646,6 +668,12 @@ class _FakeAdapter:
 
     def minimized(self) -> bool:
         return self.user32.minimized
+
+    def window_alive(self) -> bool:
+        return self.user32.IsWindow(self.hwnd)
+
+    def foreground_window_info(self) -> dict[str, object]:
+        return {}
 
     def stopped(self) -> bool:
         return self.context.tasker.stopping
@@ -907,9 +935,6 @@ class FishingStatsMultiAccountUidTests(unittest.TestCase):
         self.assertEqual(fs_mod.detect_account_key(rt_a, frame=frame), "CN:123456789")
         self.assertEqual(fs_mod.detect_account_key(rt_b), "CN:200000002")
         self.assertIsNone(fs_mod.detect_account_key(rt_none, frame=frame))
-        # Test stubs without `.ocr` or `.try_detect_account` fail safely without raising.
-        self.assertIsNone(fs_mod.detect_account_key(SimpleNamespace(), frame=frame))
-        self.assertEqual(fs_mod.try_bind_tracker_account(SimpleNamespace(), rt_a, frame=frame), "default")
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -947,6 +972,51 @@ class FishingStatsMultiAccountUidTests(unittest.TestCase):
             self.assertEqual(doc_def["totals"]["total_catches"], 1)
             self.assertEqual(list(doc_def["totals"]["fish"].keys()), ["红衫鱼"])
 
+    def test_late_uid_bind_before_empty_cast_flush_and_short_circuit_after_bind(self) -> None:
+        frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+        roi = fs_mod.compute_uid_ocr_roi(frame.shape)
+        ocr_calls = 0
+
+        class _CountingRuntime:
+            def __init__(self, responses):
+                self._responses = list(responses)
+
+            def capture(self):
+                return frame
+
+            def ocr(self, *, roi, frame=None):
+                nonlocal ocr_calls
+                ocr_calls += 1
+                del frame
+                return self._responses.pop(0) if self._responses else []
+
+        rt = _CountingRuntime([
+            [],  # Startup missed UID (e.g. popup/loading overlay)
+            [_FakeHit("UID: 123456789", (1120, 697, 130, 18), 0.99)],  # Available before first empty-cast flush
+        ])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tracker = fs_mod.FishingSessionTracker("bazaar_bridge", root=root, min_flush_interval_s=0.0)
+            self.assertEqual(tracker.try_detect_account(rt, frame=frame), "default")
+            self.assertEqual(ocr_calls, 1)
+
+            # Empty casts (catches=0, casts=3) must bind UID BEFORE first flush locks `_flushed_once`.
+            self.assertEqual(tracker.try_detect_account(rt), "CN:123456789")
+            self.assertEqual(ocr_calls, 2)
+            tracker.sync(casts=3, catches=0, escaped=3)
+            self.assertTrue(tracker.flush(force=True))
+
+            # Once bound, repeated checks must short-circuit without invoking OCR again.
+            self.assertEqual(tracker.try_detect_account(rt), "CN:123456789")
+            self.assertEqual(ocr_calls, 2)
+            tracker.finish(status="completed")
+
+            self.assertFalse(fs_mod.stats_path(root, "default").exists())
+            doc = json.loads(fs_mod.stats_path(root, "CN:123456789").read_text(encoding="utf-8"))
+            self.assertEqual(doc["account_key"], "CN:123456789")
+            self.assertEqual(doc["totals"]["total_casts"], 3)
+
     def test_sync_and_finish_do_not_overwrite_new_catches_with_total_catches(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -969,6 +1039,315 @@ class FishingStatsMultiAccountUidTests(unittest.TestCase):
             self.assertEqual(doc["totals"]["total_new_catches"], 1)
             day_doc = next(iter(doc["days"].values()))
             self.assertEqual(day_doc["sessions"][0]["new_catches"], 1)
+
+
+class FishingStatsLegacyMigrationTests(unittest.TestCase):
+    @staticmethod
+    def _seed_session(
+        root: Path,
+        *,
+        account_key: str,
+        day_key: str,
+        session_id: str,
+        started_at: str,
+        casts: int,
+        catches: int,
+        fish: dict[str, int],
+        mode: str = "coastal",
+        radiant_fish: dict[str, int] | None = None,
+        status: str = "completed",
+    ) -> None:
+        ok = fs_mod.upsert_fishing_session(
+            session_id=session_id,
+            mode=mode,
+            started_at=started_at,
+            day_key=day_key,
+            casts=casts,
+            catches=catches,
+            duration_secs=300,
+            status=status,
+            fish=fish,
+            radiant_fish=radiant_fish,
+            ended_at=started_at,
+            root=root,
+            account_key=account_key,
+        )
+        assert ok
+
+    def test_fresh_upgrade_auto_merges_default_into_first_uid_and_archives_legacy_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._seed_session(
+                root,
+                account_key="default",
+                day_key="2026-12-08",
+                session_id="coastal-legacy-1",
+                started_at="2026-12-08T09:00:00+08:00",
+                casts=12,
+                catches=10,
+                fish={"沙丁鱼": 7, "东星斑": 2},
+            )
+            self._seed_session(
+                root,
+                account_key="default",
+                day_key="2026-12-09",
+                session_id="spot-legacy-2",
+                started_at="2026-12-09T11:00:00+08:00",
+                casts=5,
+                catches=4,
+                fish={"月亮鱼": 1, "红衫鱼": 3},
+                mode="spot",
+                radiant_fish={"月亮鱼": 1},
+            )
+
+            frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+            roi = fs_mod.compute_uid_ocr_roi(frame.shape)
+            rt = _FakeRuntime({roi: [_FakeHit("UID: 100000001", (1120, 697, 130, 18), 0.99)]}, live_frame=frame)
+
+            tracker = fs_mod.FishingSessionTracker("coastal", root=root, min_flush_interval_s=0.0)
+            self.assertEqual(tracker.try_detect_account(rt, frame=frame), "CN:100000001")
+
+            # Legacy default.json is already migrated & archived on bind, even before first catch.
+            self.assertFalse(fs_mod.stats_path(root, "default").exists())
+            archives = list(fs_mod.stats_dir(root).glob("default.migrated-*.json"))
+            self.assertEqual(len(archives), 1)
+
+            tracker.record_catch("青衣鱼", casts=2)
+            tracker.finish(status="completed")
+
+            doc = json.loads(fs_mod.stats_path(root, "CN:100000001").read_text(encoding="utf-8"))
+            self.assertEqual(doc["schema_version"], fs_mod.SCHEMA_VERSION)
+            self.assertEqual(doc["account_key"], "CN:100000001")
+            self.assertEqual(doc["legacy_sources"], ["default"])
+            self.assertTrue(isinstance(doc.get("migrated_at"), str) and doc["migrated_at"])
+            self.assertEqual(doc["totals"]["total_sessions"], 3)
+            self.assertEqual(doc["totals"]["total_catches"], 15)
+            # 1 unidentified catch from coastal-legacy-1 (10 - 9 = 1) must be recomputed accurately.
+            self.assertEqual(doc["totals"]["total_unidentified_catches"], 1)
+            self.assertEqual(doc["totals"]["total_purple_catches"], 2)
+            self.assertEqual(doc["totals"]["total_gold_rarity_catches"], 2)
+            self.assertEqual(doc["totals"]["total_radiant_catches"], 1)
+            self.assertEqual(doc["totals"]["first_recorded_at"], "2026-12-08T09:00:00+08:00")
+
+    def test_existing_beta_split_merges_overlapping_days_deduplicates_sessions_and_stays_idempotent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Simulate v0.2.5 legacy history + v0.2.6-beta.1 split UID ledger already on disk.
+            self._seed_session(
+                root,
+                account_key="default",
+                day_key="2026-12-07",
+                session_id="coastal-d1",
+                started_at="2026-12-07T08:00:00+08:00",
+                casts=10,
+                catches=8,
+                fish={"沙丁鱼": 6, "大黄鱼": 1},
+            )
+            self._seed_session(
+                root,
+                account_key="default",
+                day_key="2026-12-10",
+                session_id="coastal-overlap",
+                started_at="2026-12-10T09:00:00+08:00",
+                casts=4,
+                catches=3,
+                fish={"沙丁鱼": 3},
+            )
+            # Write an existing CN ledger manually (as created by v0.2.6-beta.1 before this fix)
+            # containing both a newer version of `coastal-overlap` and a distinct evening session.
+            cn_path = fs_mod.stats_path(root, "CN:100000001")
+            overlap_newer = {
+                "id": "2026-12-10-coastal-overlap",
+                "session_id": "coastal-overlap",
+                "mode": "coastal",
+                "started_at": "2026-12-10T09:00:00+08:00",
+                "updated_at": "2026-12-10T09:30:00+08:00",
+                "ended_at": "2026-12-10T09:30:00+08:00",
+                "duration_secs": 600,
+                "status": "completed",
+                "stop_reason": "",
+                "casts": 6,
+                "catches": 5,
+                "gold_catches": 0,
+                "purple_catches": 0,
+                "gold_rarity_catches": 0,
+                "radiant_catches": 0,
+                "new_catches": 0,
+                "unidentified_catches": 0,
+                "eats": 0,
+                "escaped": 0,
+                "timeouts": 0,
+                "red_pauses": 0,
+                "record_harvest": True,
+                "fish": {"沙丁鱼": 5},
+            }
+            evening_session = {
+                **overlap_newer,
+                "id": "2026-12-10-assist-eve",
+                "session_id": "assist-eve",
+                "mode": "assist",
+                "started_at": "2026-12-10T20:00:00+08:00",
+                "updated_at": "2026-12-10T20:20:00+08:00",
+                "ended_at": "2026-12-10T20:20:00+08:00",
+                "casts": 2,
+                "catches": 2,
+                "fish": {"月亮鱼": 2},
+            }
+            existing_days = {"2026-12-10": fs_mod._recompute_day({"sessions": [overlap_newer, evening_session]})}
+            existing_doc = {
+                "schema_version": fs_mod.SCHEMA_VERSION,
+                "scope": "fishing_stats",
+                "account_key": "CN:100000001",
+                "updated_at": "2026-12-10T20:20:00+08:00",
+                "totals": fs_mod._recompute_totals(existing_days),
+                "days": existing_days,
+            }
+            fs_mod.write_json(cn_path, existing_doc)
+            # Ensure legacy `coastal-overlap` has an older updated_at so the target version wins dedupe.
+            legacy_path = fs_mod.stats_path(root, "default")
+            legacy_raw = json.loads(legacy_path.read_text(encoding="utf-8"))
+            legacy_raw["days"]["2026-12-10"]["sessions"][0]["updated_at"] = "2026-12-10T09:10:00+08:00"
+            fs_mod.write_json(legacy_path, legacy_raw)
+
+            self.assertTrue(fs_mod.migrate_legacy_default_ledger("CN:100000001", root=root))
+            self.assertFalse(legacy_path.exists())
+
+            merged = json.loads(cn_path.read_text(encoding="utf-8"))
+            self.assertEqual(merged["schema_version"], 1)
+            self.assertEqual(merged["legacy_sources"], ["default"])
+            self.assertEqual(sorted(merged["days"].keys()), ["2026-12-07", "2026-12-10"])
+            # 3 unique sessions total: coastal-d1 (8) + coastal-overlap newer (5) + assist-eve (2) = 15 catches.
+            self.assertEqual(merged["totals"]["total_sessions"], 3)
+            self.assertEqual(merged["totals"]["total_catches"], 15)
+            self.assertEqual(merged["totals"]["total_unidentified_catches"], 1)
+            self.assertEqual(merged["totals"]["total_purple_catches"], 1)
+            self.assertEqual(merged["totals"]["total_gold_rarity_catches"], 2)
+            self.assertEqual(
+                [s["session_id"] for s in merged["days"]["2026-12-10"]["sessions"]],
+                ["coastal-overlap", "assist-eve"],
+            )
+
+            # A subsequent OCR miss creating a new default.json MUST NOT be auto-merged again,
+            # even if the archive file is later removed (protected by both archive and legacy_sources).
+            self._seed_session(
+                root,
+                account_key="default",
+                day_key="2026-12-12",
+                session_id="assist-later-miss",
+                started_at="2026-12-12T10:00:00+08:00",
+                casts=1,
+                catches=1,
+                fish={"红衫鱼": 1},
+            )
+            self.assertFalse(fs_mod.migrate_legacy_default_ledger("CN:100000001", root=root))
+            for arc in fs_mod.stats_dir(root).glob("default.migrated-*.json"):
+                arc.unlink()
+            self.assertFalse(fs_mod.migrate_legacy_default_ledger("CN:100000001", root=root))
+            self.assertTrue(fs_mod.stats_path(root, "default").is_file())
+
+    def test_multi_account_beta_upgrade_targets_earliest_uid_and_skips_newer_default_or_empty(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Legacy default (Dec 7), first recognized UID 100000001 (Dec 10), second UID 200000002 (Dec 11).
+            self._seed_session(
+                root,
+                account_key="default",
+                day_key="2026-12-07",
+                session_id="legacy-s1",
+                started_at="2026-12-07T08:00:00+08:00",
+                casts=3,
+                catches=3,
+                fish={"沙丁鱼": 3},
+            )
+            for uid, day, started, fish in (
+                ("CN:100000001", "2026-12-10", "2026-12-10T09:00:00+08:00", {"青衣鱼": 1}),
+                ("CN:200000002", "2026-12-11", "2026-12-11T09:00:00+08:00", {"东星斑": 1}),
+            ):
+                p = fs_mod.stats_path(root, uid)
+                day_doc = fs_mod._recompute_day(
+                    {
+                        "sessions": [
+                            {
+                                "id": f"{day}-seed",
+                                "session_id": f"seed-{uid}",
+                                "mode": "spot",
+                                "started_at": started,
+                                "updated_at": started,
+                                "ended_at": started,
+                                "duration_secs": 120,
+                                "status": "completed",
+                                "stop_reason": "",
+                                "casts": 1,
+                                "catches": 1,
+                                "fish": fish,
+                            }
+                        ]
+                    }
+                )
+                fs_mod.write_json(
+                    p,
+                    {
+                        "schema_version": 1,
+                        "scope": "fishing_stats",
+                        "account_key": uid,
+                        "updated_at": started,
+                        "totals": fs_mod._recompute_totals({day: day_doc}),
+                        "days": {day: day_doc},
+                    },
+                )
+
+            # Even when fishing starts on the second UID, legacy default merges into the FIRST UID (100000001).
+            self._seed_session(
+                root,
+                account_key="CN:200000002",
+                day_key="2026-12-11",
+                session_id="second-new",
+                started_at="2026-12-11T15:00:00+08:00",
+                casts=2,
+                catches=2,
+                fish={"红衫鱼": 2},
+            )
+            self.assertFalse(fs_mod.stats_path(root, "default").exists())
+            doc_first = json.loads(fs_mod.stats_path(root, "CN:100000001").read_text(encoding="utf-8"))
+            doc_second = json.loads(fs_mod.stats_path(root, "CN:200000002").read_text(encoding="utf-8"))
+            self.assertEqual(doc_first["legacy_sources"], ["default"])
+            self.assertEqual(doc_first["totals"]["total_catches"], 4)
+            self.assertNotIn("legacy_sources", doc_second)
+            self.assertEqual(doc_second["totals"]["total_catches"], 3)
+
+        with tempfile.TemporaryDirectory() as tmp2:
+            root2 = Path(tmp2)
+            # Brand-new v0.2.6 user (CN ledger Dec 11) who hits a later OCR miss (default Dec 13) -> do NOT merge.
+            self._seed_session(
+                root2,
+                account_key="CN:100000001",
+                day_key="2026-12-11",
+                session_id="uid-first",
+                started_at="2026-12-11T10:00:00+08:00",
+                casts=2,
+                catches=2,
+                fish={"沙丁鱼": 2},
+            )
+            self._seed_session(
+                root2,
+                account_key="default",
+                day_key="2026-12-13",
+                session_id="later-ocr-miss",
+                started_at="2026-12-13T10:00:00+08:00",
+                casts=1,
+                catches=1,
+                fish={"红衫鱼": 1},
+            )
+            self.assertFalse(fs_mod.migrate_legacy_default_ledger("CN:100000001", root=root2))
+            self.assertTrue(fs_mod.stats_path(root2, "default").is_file())
+
+        with tempfile.TemporaryDirectory() as tmp3:
+            root3 = Path(tmp3)
+            # Empty default.json (0 sessions) must not be archived or create empty legacy_sources.
+            fs_mod.write_json(fs_mod.stats_path(root3, "default"), fs_mod._blank_ledger("default"))
+            self.assertFalse(fs_mod.migrate_legacy_default_ledger("CN:100000001", root=root3))
+            self.assertTrue(fs_mod.stats_path(root3, "default").is_file())
+            self.assertFalse(fs_mod.stats_path(root3, "CN:100000001").exists())
 
 
 if __name__ == "__main__":

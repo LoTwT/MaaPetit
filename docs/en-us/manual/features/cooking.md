@@ -6,7 +6,7 @@
 
 1. Open **Add Task -> Fishing & Cooking** and add **Auto-Cooking** to your current tab.
 2. Expand the task options to configure **Ingredient Quality Range** and **Max Cooking Rounds**:
-   - **Ingredient Quality Range**: `Blue & Below (Default)`, `Purple & Below`, or `Gold & Below`
+   - **Ingredient Quality Range**: `White Only (Normal)`, `Blue & Below (Default)`, `Purple & Below`, or `Gold & Below`
    - **Max Cooking Rounds**: `Unlimited (stop when out of mats or quality exceeds limit)` (default), or `5`, `10`, `20`, `50` rounds
 3. Inside *Petit Planet*, interact with a stove to open the cooking screen and click the recipe you want to make.
 4. Check **Auto-Cooking** in MaaPetit and click **Start Tasks** (default hotkey `F10`).
@@ -22,7 +22,7 @@ Game stoves automatically fill ingredient slots with higher-rarity items once lo
 
 1. **Two-Frame Slot Quality Verification**: Before clicking *Start Cooking*, MaaPetit samples the quality background color of every active ingredient slot on the right across two consecutive frames. If any slot exceeds your chosen quality cap—or shows an ambiguous/occluded background—the task halts immediately without starting the stove.
 2. **High-Quality Confirmation Popup Handling**: When the game opens the *"This cooking session will use high-quality ingredients. Confirm?"* dialog:
-   - Under **Blue & Below (Default)**, MaaPetit immediately clicks **Cancel** and stops safely (also catching mixed stacks in multi-portion batches).
+   - Under **White Only (Normal)** or **Blue & Below (Default)**, MaaPetit immediately clicks **Cancel** and stops safely (also catching mixed stacks in multi-portion batches).
    - Under **Purple & Below** or **Gold & Below**, MaaPetit automatically clicks **Start Cooking** inside the popup to continue cooking.
 
 > [!NOTE]
@@ -30,3 +30,13 @@ Game stoves automatically fill ingredient slots with higher-rarity items once lo
 
 > [!TIP]
 > Looking for high-stamina dishes that require zero rare ingredients for AFK fishing? Open **Cooking Recipe Workbench -> Pantry Matcher**, pick the **Fishing Loop** preset, and keep **Ingredient Quality** set to `Normal Only (No Purple/Gold)`.
+
+## Shop Bulk Buy Ingredients
+
+When stocking up on Meat, Egg, and Milk in the grocery shop before a batch cooking session, add `shop_bulk_buy` (**Shop Bulk Buy Ingredients**) from **Add Task -> Fishing & Cooking**:
+
+1. Open the grocery shop screen (on the **Groceries** tab) in *Petit Planet*.
+2. Expand the task options in MaaPetit:
+   - **Ingredients to Buy** (`ShopBuy_Items`): Check any combination of `Meat`, `Egg`, and `Milk` (all three selected by default).
+   - **Loops Per Ingredient** (`ShopBuy_Loops`): Pick `5`, `10` (default), `20`, `30`, `50`, or `Custom Loop Count` (`1` to `999`). Each loop drags the quantity slider to maximum (10 units), confirms the purchase, and dismisses the *Item Obtained* overlay.
+3. Every round strictly verifies the dialog header (*Purchase Item*), preview icon, exact item name, gold coin total bar, and max slider state before clicking Buy. If a non-grocery tab, forbidden keyword (such as recharge/exchange/insufficient funds), or unconfirmed settlement is detected, MaaPetit cancels safely and aborts cleanly with an error status.

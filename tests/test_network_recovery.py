@@ -60,6 +60,19 @@ def _synth_network_modal_frame(
     return frame
 
 
+class _LabeledFrame(np.ndarray):
+    label: str
+
+    def __str__(self) -> str:
+        return self.label
+
+
+def _labeled_frame(label: str) -> _LabeledFrame:
+    arr = np.zeros((16, 16, 3), dtype=np.uint8).view(_LabeledFrame)
+    arr.label = label
+    return arr
+
+
 def _make_stub_runtime(
     *,
     frames_fn,
@@ -75,10 +88,11 @@ def _make_stub_runtime(
         capture_vertical_scale = vertical_scale
 
         def capture(self):
-            return frames_fn()
+            f = frames_fn()
+            return _labeled_frame(f) if isinstance(f, str) else f
 
         def ocr(self, *, roi=(0, 0, 1280, 720), frame=None, **_kwargs):
-            key = frame if isinstance(frame, str) else getattr(frame, "_tag", "array")
+            key = str(frame) if isinstance(frame, _LabeledFrame) else (frame if isinstance(frame, str) else getattr(frame, "_tag", "array"))
             return list(ocr_map.get(key, {}).get(tuple(roi), []))
 
         def find_text(self, patterns, *, roi=(0, 0, 1280, 720), frame=None, **_kwargs):
@@ -412,7 +426,7 @@ class TestNetworkReconnectStateMachine(unittest.TestCase):
             NetworkReconnectConfig(enabled=False, max_retries=3, max_wait_seconds=90.0),
             now_fn=lambda: clock["t"],
         )
-        res = guard.check_and_recover(rt, "disconnect", adapter=adapter)
+        res = guard.check_and_recover(rt, _labeled_frame("disconnect"), adapter=adapter)
         self.assertEqual(res.status, "disabled")
         self.assertTrue(res.fatal)
         self.assertEqual(clicks, [])
@@ -454,13 +468,13 @@ class TestNetworkReconnectStateMachine(unittest.TestCase):
         )
 
         def _dismiss(fr) -> bool:
-            if fr == "monthly_card":
+            if str(fr) == "monthly_card":
                 dismiss_called["n"] += 1
                 clock["t"] += 0.5
                 return True
             return False
 
-        res = guard.check_and_recover(rt, "disconnect", dismiss_overlay_fn=_dismiss)
+        res = guard.check_and_recover(rt, _labeled_frame("disconnect"), dismiss_overlay_fn=_dismiss)
         self.assertEqual(res.status, "recovered")
         self.assertTrue(res.recovered)
         self.assertFalse(res.fatal)
@@ -496,14 +510,14 @@ class TestNetworkReconnectStateMachine(unittest.TestCase):
         for idx in (1, 2, 3):
             clock["t"] += 30.0
             state["seq"] = ["loading", "world", "world", "world"]
-            res = guard.check_and_recover(rt, "disconnect")
+            res = guard.check_and_recover(rt, _labeled_frame("disconnect"))
             self.assertEqual(res.status, "recovered")
             self.assertEqual(res.retries_in_window, idx)
 
         # 4th disconnect within 10-minute window (> 3) must give up and report fatal error!
         clicks_before = len(clicks)
         clock["t"] += 20.0
-        res4 = guard.check_and_recover(rt, "disconnect")
+        res4 = guard.check_and_recover(rt, _labeled_frame("disconnect"))
         self.assertEqual(res4.status, "too_many_disconnects")
         self.assertTrue(res4.fatal)
         self.assertEqual(len(clicks), clicks_before)
@@ -512,7 +526,7 @@ class TestNetworkReconnectStateMachine(unittest.TestCase):
         # After sliding window expires (> 600s later), retries work again
         clock["t"] += 650.0
         state["seq"] = ["loading", "world", "world", "world"]
-        res5 = guard.check_and_recover(rt, "disconnect")
+        res5 = guard.check_and_recover(rt, _labeled_frame("disconnect"))
         self.assertEqual(res5.status, "recovered")
         self.assertEqual(res5.retries_in_window, 1)
 
@@ -533,7 +547,7 @@ class TestNetworkReconnectStateMachine(unittest.TestCase):
             NetworkReconnectConfig(enabled=True, max_retries=3, max_wait_seconds=90.0),
             now_fn=lambda: clock["t"],
         )
-        res = guard.check_and_recover(rt, "disconnect")
+        res = guard.check_and_recover(rt, _labeled_frame("disconnect"))
         self.assertEqual(res.status, "too_many_disconnects")
         self.assertTrue(res.fatal)
         self.assertEqual(len(clicks), 3)
@@ -563,7 +577,7 @@ class TestNetworkReconnectStateMachine(unittest.TestCase):
             NetworkReconnectConfig(enabled=True, max_retries=3, max_wait_seconds=10.0),
             now_fn=lambda: clock["t"],
         )
-        res = guard.check_and_recover(rt, "disconnect")
+        res = guard.check_and_recover(rt, _labeled_frame("disconnect"))
         self.assertEqual(res.status, "reconnect_timeout")
         self.assertTrue(res.fatal)
 
@@ -582,7 +596,7 @@ class TestNetworkReconnectStateMachine(unittest.TestCase):
             NetworkReconnectConfig(enabled=True, max_retries=3, max_wait_seconds=12.0),
             now_fn=lambda: clock["t"],
         )
-        res = guard.check_and_recover(rt, "disconnect")
+        res = guard.check_and_recover(rt, _labeled_frame("disconnect"))
         self.assertEqual(res.status, "reconnect_timeout")
         self.assertTrue(res.fatal)
         self.assertGreaterEqual(clock["t"], 12.0)
@@ -606,7 +620,7 @@ class TestNetworkReconnectStateMachine(unittest.TestCase):
             NetworkReconnectConfig(enabled=True, max_retries=3, max_wait_seconds=90.0),
             now_fn=lambda: clock["t"],
         )
-        res = guard.check_and_recover(rt, "disconnect")
+        res = guard.check_and_recover(rt, _labeled_frame("disconnect"))
         self.assertEqual(res.status, "manual_login_required")
         self.assertTrue(res.fatal)
         self.assertEqual(diags[-1][0], "network_reconnect_manual_login")
@@ -633,6 +647,15 @@ class TestFishingAndStartGameNetworkIntegration(unittest.TestCase):
                 return True
 
             def foreground(self) -> bool:
+                return True
+
+            def capturable(self) -> bool:
+                return True
+
+            def bg_left_down(self) -> bool:
+                return True
+
+            def bg_left_up(self) -> bool:
                 return True
 
             def down(self, _k):

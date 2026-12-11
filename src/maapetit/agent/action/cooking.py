@@ -53,12 +53,14 @@ REWARD_COOLDOWN_SEC = 0.40
 STAGE2_COOLDOWN_SEC = 0.06
 
 _QUALITY_SHORT_LABEL: dict[str, str] = {
+    "white": "仅白色（普通）",
     "blue": "蓝色及以下",
     "purple": "紫色及以下",
     "gold": "金色及以下",
 }
 
 _QUALITY_DETAIL_LABEL: dict[str, str] = {
+    "white": "仅普通（白色）",
     "blue": "普通/蓝色",
     "purple": "普通/蓝/紫色",
     "gold": "普通/蓝/紫/金色",
@@ -80,6 +82,7 @@ def _slot_block_message(reason: str, max_quality: str = DEFAULT_COOK_MAX_QUALITY
     scope_short = _QUALITY_SHORT_LABEL[tier]
     scope_detail = _QUALITY_DETAIL_LABEL[tier]
     messages = {
+        "blue_slot": f"检测到蓝色（优质）食材已进入右侧槽位，超出所选品质范围（{scope_short}），已自动停机。",
         "purple_slot": f"检测到紫色（特优）食材已进入右侧槽位，超出所选品质范围（{scope_short}），已自动停机。",
         "gold_slot": f"检测到金色（顶级）食材已进入右侧槽位，超出所选品质范围（{scope_short}），已自动停机。",
         "no_slots": "未检测到右侧食材槽位，已自动停机。",
@@ -133,7 +136,9 @@ def run_auto_cook_loop(
     esc_presses = 0
     stop_reason = ""
     limit_desc = f"上限 {max_rounds} 轮" if max_rounds > 0 else "不限轮数"
-    if tier == "blue":
+    if tier == "white":
+        quality_desc = "品质范围：仅白色（普通）（仅普通放行，遇蓝/紫/金槽位或高品质弹窗自动取消并停机）"
+    elif tier == "blue":
         quality_desc = "品质范围：蓝色及以下（普通/蓝色放行，高品质弹窗自动取消并停机）"
     elif tier == "purple":
         quality_desc = "品质范围：紫色及以下（普通/蓝/紫色放行并自动确认高品质弹窗，遇金色槽位停机）"
@@ -512,7 +517,7 @@ class AutoCookAction(CustomAction):
     """Standalone auto-cooking loop for 《星布谷地》."""
 
     def run(self, context, argv):
-        params = parse_custom_param(getattr(argv, "custom_action_param", None), "自动做菜参数")
+        params = parse_custom_param(argv.custom_action_param, "自动做菜参数")
         max_rounds = max(0, int(params.get("max_rounds", 0) or 0))
         max_quality = normalize_cook_max_quality(params.get("max_quality", DEFAULT_COOK_MAX_QUALITY))
         runtime = Runtime(context)

@@ -10,8 +10,10 @@ or chat text, and silently ignores any network errors.
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
+from typing import Any
 import ctypes
 import datetime
 import json
@@ -23,6 +25,7 @@ import threading
 import urllib.request
 
 from maapetit.agent.coastal_samples import (
+    _InfoController,
     _QUOTA_FILE as _SAMPLE_QUOTA_FILE,
     _load_quota_state as _load_sample_quota_state,
     collect_environment_metadata,
@@ -47,7 +50,7 @@ ALLOWED_KINDS = frozenset(
     }
 )
 
-_TASK_METRICS: ContextVar[dict | None] = ContextVar("maapetit_task_metrics", default=None)
+_TASK_METRICS: ContextVar[dict[str, object] | None] = ContextVar("maapetit_task_metrics", default=None)
 
 _PERF_LOCK = threading.Lock()
 _CAPTURE_MS: deque[float] = deque(maxlen=64)
@@ -118,7 +121,7 @@ def _sanitize_value(value, *, depth: int = 0):
         return _sanitize_str(value)
     if isinstance(value, (list, tuple)):
         return [_sanitize_value(v, depth=depth + 1) for v in list(value)[:20]]
-    if isinstance(value, dict):
+    if isinstance(value, Mapping):
         out: dict[str, object] = {}
         for k, v in list(value.items())[:32]:
             ks = str(k).strip()[:40]
@@ -146,7 +149,7 @@ def _classify_aspect(w: int, h: int) -> str:
     return f"{ratio:.2f}:1"
 
 
-def _read_display_metrics() -> dict:
+def _read_display_metrics() -> dict[str, object]:
     if os.name != "nt":
         return {}
     out: dict[str, object] = {}
@@ -186,7 +189,7 @@ def _percentile(values: list[float], pct: float) -> float | None:
     return round(ordered[idx], 1)
 
 
-def get_perf_summary() -> dict:
+def get_perf_summary() -> dict[str, object]:
     with _PERF_LOCK:
         caps = list(_CAPTURE_MS)
         ocrs = list(_OCR_MS)
@@ -230,7 +233,7 @@ def _current_app_version() -> str:
     return os.environ.get("PI_MAAPETIT_APP_VERSION", "").strip()[:24]
 
 
-def _load_telemetry_quota(path: Path, *, version: str | None = None) -> dict:
+def _load_telemetry_quota(path: Path, *, version: str | None = None) -> dict[str, Any]:
     today = datetime.date.today().isoformat()
     cur_ver = _current_app_version() if version is None else str(version).strip()[:24]
     sample_client_id = ""
@@ -311,9 +314,9 @@ def _post_event(url: str, body: bytes, version: str, client_id: str) -> None:
         return
 
 
-def emit_event(kind: str, data: dict, *, quota_path: Path = _TELEMETRY_QUOTA_FILE) -> bool:
+def emit_event(kind: str, data: Mapping[str, object], *, quota_path: Path = _TELEMETRY_QUOTA_FILE) -> bool:
     """Queue a single sanitized JSON telemetry event in a background daemon thread."""
-    if kind not in ALLOWED_KINDS or not isinstance(data, dict) or not telemetry_enabled():
+    if kind not in ALLOWED_KINDS or not telemetry_enabled():
         return False
     url = resolve_telemetry_url()
     raw_version = _current_app_version()
@@ -350,7 +353,11 @@ def emit_event(kind: str, data: dict, *, quota_path: Path = _TELEMETRY_QUOTA_FIL
     return True
 
 
-def emit_env_profile_once(*, quota_path: Path = _TELEMETRY_QUOTA_FILE, controller=None) -> bool:
+def emit_env_profile_once(
+    *,
+    quota_path: Path = _TELEMETRY_QUOTA_FILE,
+    controller: _InfoController | None = None,
+) -> bool:
     """Emit at most one anonymous environment + performance profile per day (and per app version)."""
     global _ENV_SENT_DAY, _ENV_SENT_VERSION
     if not telemetry_enabled():
@@ -362,11 +369,7 @@ def emit_env_profile_once(*, quota_path: Path = _TELEMETRY_QUOTA_FILE, controlle
     _ENV_SENT_DAY = today
     _ENV_SENT_VERSION = cur_ver
 
-    env_meta = (
-        collect_environment_metadata(controller=controller)
-        if controller is not None
-        else collect_environment_metadata()
-    )
+    env_meta = collect_environment_metadata(controller=controller)
     perf = get_perf_summary()
     disp = _read_display_metrics()
     payload: dict[str, object] = {

@@ -197,7 +197,7 @@ class TestStructuredTelemetry(unittest.TestCase):
         )
         adapter = SimpleNamespace(check=lambda: None, release=lambda: None)
         coastal = SimpleNamespace(reticle_ready=True)
-        fvision = SimpleNamespace(tool_tab_ready=False, is_tool_visible=lambda _f: True)
+        fvision = SimpleNamespace(tool_tab_ready=False, rod_action_ready=False, is_tool_visible=lambda _f: True)
         detector = SimpleNamespace(detect=lambda _f: None)
         food_v = SimpleNamespace(ready=False)
         sampler = SimpleNamespace(
@@ -230,6 +230,20 @@ class TestStructuredTelemetry(unittest.TestCase):
         ])
         fish_calls = iter([[fish1], [fish2], []])
         stats: Counter[str] = Counter()
+        stats_tracker = SimpleNamespace(
+            new_catches=0,
+            try_detect_account=lambda *_a, **_kw: "default",
+            note_catch_rarity=lambda *_a, **_kw: None,
+            note_catch_radiant=lambda *_a, **_kw: None,
+            note_last_catch=lambda *_a, **_kw: None,
+            sync=lambda *_a, **_kw: None,
+            flush=lambda *_a, **_kw: False,
+        )
+        network_guard = SimpleNamespace(
+            check_and_recover=lambda *_a, **_kw: SimpleNamespace(
+                fatal=False, status="none", recovered=False, frame=None, message=""
+            ),
+        )
         with (
             patch.object(bf_mod, "detect_bazaar_canal_fish", side_effect=lambda *a, **kw: next(fish_calls, [])),
             patch.object(bf_mod, "aim_and_cast_reticle", side_effect=lambda *a, **kw: next(aim_seq)),
@@ -257,6 +271,8 @@ class TestStructuredTelemetry(unittest.TestCase):
                 avoid_competition=False,
                 harvest_counts=Counter(),
                 stats=stats,
+                stats_tracker=stats_tracker,
+                network_guard=network_guard,
             )
         self.assertEqual((status, c_add, cast_add, eat_add), ("done", 1, 1, 0))
         self.assertEqual(stats["aim_cancels"], 1)
@@ -297,7 +313,11 @@ class TestStructuredTelemetry(unittest.TestCase):
                 reg_mod._ACTION_TYPES.pop("test.stop_outcome", None)
 
             tasker = SimpleNamespace(stopping=stopping, controller=None)
-            context = SimpleNamespace(tasker=tasker, run_task=lambda *_a: None)
+            context = SimpleNamespace(
+                tasker=tasker,
+                run_task=lambda *_a: None,
+                get_node_data=lambda _name: None,
+            )
             with (
                 patch.object(reg_mod, "emit_event") as emit,
                 patch.object(reg_mod, "emit_env_profile_once"),
@@ -695,6 +715,70 @@ class TestStructuredTelemetry(unittest.TestCase):
         self.assertIs(pre_ok[1]["catch_is_rare"], True)
         self.assertNotIn("gold_mismatch", pre_ok[1])
         self.assertIsNone(pre_ok[2])
+
+    def test_coastal_fishing_records_cast_strategy_in_task_metrics(self) -> None:
+        from types import SimpleNamespace
+        from maapetit.agent import registration as reg_mod
+        from maapetit.agent.action import coastal_fishing as cf_mod
+
+        for raw_param, expected_strategy in (
+            ({}, "center_recheck"),
+            ({"cast_strategy": "classic"}, "classic"),
+            ({"cast_strategy": "center_recheck"}, "center_recheck"),
+            ({"cast_strategy": "unknown_value"}, "center_recheck"),
+        ):
+            with self.subTest(raw_param=raw_param):
+                adapter = SimpleNamespace(
+                    bindings={"forward": "w"},
+                    check=lambda: None,
+                    release=lambda: None,
+                    window_alive=lambda: True,
+                    foreground=lambda: True,
+                    capture_requires_foreground=False,
+                )
+                runtime = SimpleNamespace(
+                    stopped=True,
+                    controller=None,
+                    display_profile=cf_mod.DisplayProfile.WINDOWED,
+                    capture_vertical_scale=1.0,
+                    _foreground_input=lambda: adapter,
+                    log=lambda *a, **kw: None,
+                )
+                fake_fishing_vision = SimpleNamespace(bite_ready=True)
+                fake_coastal_vision = SimpleNamespace(reticle_ready=True)
+                fake_tracker = SimpleNamespace(
+                    finish=lambda **kw: True,
+                    fish_rarity={},
+                    try_detect_account=lambda *_a, **_kw: "default",
+                )
+                context = SimpleNamespace(
+                    tasker=SimpleNamespace(stopping=False, controller=None),
+                    get_node_data=lambda _name: None,
+                )
+                argv = SimpleNamespace(node_name="MaaPetit_CoastalFishing", custom_action_param=raw_param)
+
+                with (
+                    patch.object(reg_mod, "emit_event") as emit,
+                    patch.object(reg_mod, "emit_env_profile_once"),
+                    patch("maapetit.agent.navigation.controller.ForegroundInput", return_value=adapter),
+                    patch.object(cf_mod, "Runtime", return_value=runtime),
+                    patch.object(cf_mod, "FishingVision", return_value=fake_fishing_vision),
+                    patch.object(cf_mod, "CoastalVision", return_value=fake_coastal_vision),
+                    patch.object(cf_mod, "DialogueDetector", return_value=SimpleNamespace()),
+                    patch.object(cf_mod, "FoodVision", return_value=SimpleNamespace(ready=False)),
+                    patch.object(cf_mod, "CoastalSampleCollector", return_value=SimpleNamespace()),
+                    patch.object(cf_mod, "FishingSessionTracker", return_value=fake_tracker),
+                    patch.object(cf_mod, "ensure_fishing_rod_equipped", return_value=True),
+                ):
+                    ok = cf_mod.CoastalFishingAction().run(context=context, argv=argv)
+
+                self.assertFalse(ok)
+                self.assertTrue(emit.called)
+                kind, payload = emit.call_args.args
+                self.assertEqual(kind, "task_summary")
+                metrics = payload.get("metrics") or {}
+                self.assertEqual(metrics.get("mode"), "coastal")
+                self.assertEqual(metrics.get("cast_strategy"), expected_strategy)
 
 
 if __name__ == "__main__":

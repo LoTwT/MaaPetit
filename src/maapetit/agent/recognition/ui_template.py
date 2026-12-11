@@ -54,7 +54,7 @@ class UITemplateRecognition(CustomRecognition):
                                   np.array(color[0]), np.array(color[1])) if color else
                       cv2.threshold(cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY),
                                     gray[0], gray[1], cv2.THRESH_BINARY)[1])
-            preprocessing = {"color": color} if color else {"gray_limit": gray}
+            preprocessing: dict[str, object] = {"color": color} if color else {"gray_limit": gray}
             masked = param.get("mask", False)
             if type(masked) is not bool:
                 raise ValueError("页面模板遮罩参数无效。")

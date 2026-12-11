@@ -7,25 +7,27 @@ from contextvars import ContextVar
 import threading
 import time as wall_time
 import traceback
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Protocol
 from weakref import WeakSet
 
+from maapetit.agent.img_types import Frame
 from maapetit.agent.client_config import node_action_params
 from maapetit.agent.navigation.models import GameWindowClosed, NavigationError
-from maapetit.agent.game_view import GameFrameSizeError, display_profile, require_game_frame
+from maapetit.agent.game_view import GameFrameSizeError, GameViewport, display_profile, parse_game_frame
 from maapetit.agent.message_log import write_message
 from maapetit.agent.diagnostics import FailureEvidence
 from maapetit.agent.performance import count
+
+if TYPE_CHECKING:
+    from maapetit.agent.navigation.controller import ForegroundInput
 
 
 class TaskStopped(NavigationError):
     pass
 
 
-class ForegroundChanged(RuntimeError):
-    """A guarded input was cancelled before submission after a focus pause."""
-
-
-_ACTIVE = ContextVar("foreground_task", default=None)
+_ACTIVE: ContextVar[ForegroundSession | None] = ContextVar("foreground_task", default=None)
 REFOCUS_INTERVAL = 3
 DEFAULT_STOP_POLL_INTERVAL = 0.1
 FOCUS_LOST_DEBOUNCE = 0.15
@@ -34,48 +36,32 @@ _SESSIONS = OrderedDict()
 _RUNNING = {}
 
 
-def active_session():
+def active_session() -> ForegroundSession | None:
     return _ACTIVE.get()
 
 
-def _adapter_window_alive(adapter) -> bool:
-    """Query adapter liveness, falling back to the legacy Win32 handle check."""
-    window_alive = getattr(adapter, "window_alive", None)
-    if callable(window_alive):
-        return bool(window_alive())
-    user32 = getattr(adapter, "user32", None)
-    hwnd = getattr(adapter, "hwnd", None)
-    return bool(user32 is not None and user32.IsWindow(hwnd))
+class _WaitJob(Protocol):
+    @property
+    def succeeded(self) -> bool: ...
 
 
-def _adapter_window_minimized(adapter) -> bool:
-    """Query adapter minimized state, falling back to the legacy Win32 handle check."""
-    minimized = getattr(adapter, "minimized", None)
-    if callable(minimized):
-        return bool(minimized())
-    user32 = getattr(adapter, "user32", None)
-    hwnd = getattr(adapter, "hwnd", None)
-    is_iconic = getattr(user32, "IsIconic", None)
-    return bool(callable(is_iconic) and hwnd and is_iconic(hwnd))
+class _PostHandle(Protocol):
+    def wait(self) -> _WaitJob: ...
 
 
-def _adapter_foreground_info(adapter) -> dict[str, object]:
-    """Best-effort privacy-safe snapshot of the current OS foreground window."""
-    getter = getattr(adapter, "foreground_window_info", None)
-    if callable(getter):
-        try:
-            info = getter()
-            if isinstance(info, dict):
-                return info
-        except Exception:
-            return {}
-    hwnd = getattr(adapter, "hwnd", None)
-    if type(hwnd) is int and hwnd > 0:
-        return {
-            "expected_hwnd": hwnd,
-            "expected_minimized": _adapter_window_minimized(adapter),
-        }
-    return {}
+class _KeyUpController(Protocol):
+    def post_key_up(self, key: int) -> _PostHandle: ...
+
+
+class _WindowAdapter(Protocol):
+    stopped: Callable[[], bool]
+    capture_requires_foreground: bool
+    @property
+    def controller(self) -> _KeyUpController: ...
+    def window_alive(self) -> bool: ...
+    def minimized(self) -> bool: ...
+    def foreground_window_info(self) -> dict[str, object]: ...
+    def foreground(self) -> bool: ...
 
 
 def _format_hwnd(value: object) -> str:
@@ -176,14 +162,14 @@ class ForegroundSession:
                 self._pause_started_at = None
             self.waiting = False
 
-    def _confirm_focus_lost(self, adapter, *, lost_at: float) -> tuple[bool, float, int]:
+    def _confirm_focus_lost(self, adapter: _WindowAdapter, *, lost_at: float) -> tuple[bool, float, int]:
         """Re-check focus loss across FOCUS_LOST_DEBOUNCE to filter transient flickers.
 
         Skips waiting immediately when the game window is minimized, closed, or the
         task is stopping. Returns `(confirmed, elapsed_s, samples)`.
         """
         samples = 1
-        if FOCUS_LOST_DEBOUNCE <= 0 or _adapter_window_minimized(adapter):
+        if FOCUS_LOST_DEBOUNCE <= 0 or adapter.minimized():
             return True, 0.0, samples
         deadline = lost_at + FOCUS_LOST_DEBOUNCE
         while True:
@@ -193,12 +179,12 @@ class ForegroundSession:
             wall_time.sleep(min(FOCUS_LOST_POLL_INTERVAL, remaining))
             if self.stopped() or adapter.stopped():
                 raise TaskStopped("任务已停止。")
-            if not _adapter_window_alive(adapter):
+            if not adapter.window_alive():
                 self.window_closed()
             samples += 1
             if adapter.foreground():
                 return False, max(0.0, wall_time.monotonic() - lost_at), samples
-            if _adapter_window_minimized(adapter):
+            if adapter.minimized():
                 return True, max(0.0, wall_time.monotonic() - lost_at), samples
 
     def _record_focus_diagnostic(
@@ -247,7 +233,7 @@ class ForegroundSession:
         self.evidence.observe(kind, **payload)
         write_message(detail, None)
 
-    def active_seconds(self):
+    def active_seconds(self) -> float:
         """Return a non-blocking pause-adjusted running-time snapshot.
 
         Unlike `task_time.monotonic()` this never calls `wait()`, so stats can
@@ -262,12 +248,12 @@ class ForegroundSession:
                 paused += now - self._pause_started_at
         return now - paused
 
-    def validate_frame(self, frame):
+    def parse_frame(self, frame: Frame | None) -> tuple[GameViewport, Frame]:
         """Reject incompatible coordinates once, before any recovery can click."""
         if self._frame_failure:
             raise TaskStopped(self._frame_failure)
         try:
-            viewport = require_game_frame(frame, self.display_profile)
+            viewport, valid_frame = parse_game_frame(frame, self.display_profile)
         except GameFrameSizeError as error:
             self.evidence.save("frame_size", str(error), image=frame, generation=self.generation)
             message = f"任务已停止：{error}"
@@ -289,7 +275,10 @@ class ForegroundSession:
                     traceback.print_exc()
             raise TaskStopped(message) from error
         self.frame_validated = True
-        return viewport
+        return (viewport, valid_frame)
+
+    def validate_frame(self, frame: Frame | None) -> GameViewport:
+        return self.parse_frame(frame)[0]
 
     def _focus_lost_mode(self):
         try:
@@ -338,7 +327,7 @@ class ForegroundSession:
             self._stop_checked_at = None
             self._cached_stopping = False
 
-    def stopped(self, *, fresh=False):
+    def stopped(self, *, fresh=False) -> bool:
         if self._frame_failure:
             return True
         now = wall_time.monotonic()
@@ -367,51 +356,60 @@ class ForegroundSession:
             self._observed_foreground = None
             self.generation += 1
 
-    def wait(self, adapter=None, *, require_foreground=False, allow_background=False):
+    def wait(
+        self,
+        adapter: _WindowAdapter | None = None,
+        *,
+        require_foreground: bool = False,
+        allow_background: bool = False,
+    ) -> None:
         if self.waiting:
             return
+        active: _WindowAdapter | ForegroundInput
         if adapter is None:
             if self.adapter is None:
                 from maapetit.agent.navigation.controller import ForegroundInput
                 self.adapter = ForegroundInput(self.controller, self.stopped)
-            adapter = self.adapter
-        if not _adapter_window_alive(adapter):
+            active = self.adapter
+        else:
+            active = adapter
+        if not active.window_alive():
             self.window_closed()
         bg_capable = bool(
             (allow_background or self._allow_background)
             and not require_foreground
-            and not adapter.capture_requires_foreground
+            and not active.capture_requires_foreground
         )
         if not self.started:
             if self.stopped():
                 raise TaskStopped("任务已停止。")
             self.started = True
             # Keep automatic startup focus for foreground tasks, never steal focus in background UI mode.
-            if not self._background_observation and not bg_capable and not adapter.foreground():
-                if not adapter.controller.post_key_up(18).wait().succeeded:
+            if not self._background_observation and not bg_capable and not active.foreground():
+                if not active.controller.post_key_up(18).wait().succeeded:
                     raise NavigationError("未能自动聚焦游戏，请检查窗口连接。")
                 # Give Unity ~180ms after WM_ACTIVATE so Raw Input re-binds and won't swallow the first key
                 # (matching the 0.15s foreground stability settle used on mid-task refocus recovery).
                 deadline = wall_time.monotonic() + 0.35
-                while not adapter.foreground() and wall_time.monotonic() < deadline:
-                    if self.stopped() or adapter.stopped():
+                while not active.foreground() and wall_time.monotonic() < deadline:
+                    if self.stopped() or active.stopped():
                         raise TaskStopped("任务已停止。")
                     wall_time.sleep(0.015)
-                if adapter.foreground() and not self.stopped():
+                if active.foreground() and not self.stopped():
                     wall_time.sleep(0.18)
         if bg_capable:
             if self.stopped():
                 raise TaskStopped("任务已停止。")
-            if not adapter.minimized():
+            if not active.minimized():
                 return
             if not self._begin_pause():
                 return
             try:
                 self.notify("游戏窗口已最小化，任务暂停；恢复窗口后自动继续（无需置于前台）。")
-                while adapter.minimized():
-                    if self.stopped() or adapter.stopped():
+                while active.minimized():
+                    if self.stopped() or active.stopped():
                         raise TaskStopped("任务已停止。")
-                    if not _adapter_window_alive(adapter):
+                    if not active.window_alive():
                         self.window_closed()
                     wall_time.sleep(0.08)
                 self.generation += 1
@@ -422,14 +420,14 @@ class ForegroundSession:
         if self._background_observation and not require_foreground:
             if self.stopped():
                 raise TaskStopped("任务已停止。")
-            foreground = adapter.foreground()
+            foreground = active.foreground()
             if self._observed_foreground is not None and foreground != self._observed_foreground:
                 for inputs in list(self.inputs):
                     inputs.release()
                 self.generation += 1
             self._observed_foreground = foreground
             return
-        if adapter.foreground():
+        if active.foreground():
             return
         if self.stopped():
             raise TaskStopped("任务已停止。")
@@ -441,8 +439,8 @@ class ForegroundSession:
                 lost_at = self._pause_started_at
             if lost_at is None:
                 lost_at = wall_time.monotonic()
-            initial_fg = _adapter_foreground_info(adapter)
-            confirmed, elapsed_s, samples = self._confirm_focus_lost(adapter, lost_at=lost_at)
+            initial_fg = active.foreground_window_info()
+            confirmed, elapsed_s, samples = self._confirm_focus_lost(active, lost_at=lost_at)
             if not confirmed:
                 commit_pause = False
                 self._record_focus_diagnostic(
@@ -452,7 +450,7 @@ class ForegroundSession:
                     samples=samples,
                 )
                 return
-            confirmed_fg = _adapter_foreground_info(adapter)
+            confirmed_fg = active.foreground_window_info()
             self._record_focus_diagnostic(
                 "focus_lost",
                 initial_fg=initial_fg,
@@ -468,12 +466,12 @@ class ForegroundSession:
             stable_since = None
             refocused_at = None
             while True:
-                if self.stopped() or adapter.stopped():
+                if self.stopped() or active.stopped():
                     raise TaskStopped("任务已停止。")
-                if not _adapter_window_alive(adapter):
+                if not active.window_alive():
                     self.window_closed()
                 now = wall_time.monotonic()
-                if adapter.foreground():
+                if active.foreground():
                     stable_since = now if stable_since is None else stable_since
                     if now-stable_since >= .15:
                         break
@@ -482,7 +480,7 @@ class ForegroundSession:
                     # Spaced out so a user alt-tabbing away can still reach the stop button.
                     if bring_back and (refocused_at is None or now-refocused_at >= REFOCUS_INTERVAL):
                         refocused_at = now
-                        adapter.controller.post_key_up(18).wait()
+                        active.controller.post_key_up(18).wait()
                 wall_time.sleep(.05)
             self.generation += 1
             self.notify("游戏已回到前台，任务继续。")
@@ -548,21 +546,23 @@ def task_session(context, task_id):
 
 
 class TaskTime:
-    def monotonic(self):
+    def monotonic(self) -> float:
         session = active_session()
         if session is None:
             return wall_time.monotonic()
         session.wait()
         return session.active_seconds()
 
-    def sleep(self, seconds):
-        if active_session() is None:
-            return wall_time.sleep(seconds)
-        deadline = self.monotonic()+seconds
+    def sleep(self, seconds: float) -> None:
+        session = active_session()
+        if session is None:
+            wall_time.sleep(seconds)
+            return
+        deadline = self.monotonic() + seconds
         while True:
-            if active_session().stopped():
+            if session.stopped():
                 raise TaskStopped("任务已停止。")
-            remaining = deadline-self.monotonic()
+            remaining = deadline - self.monotonic()
             if remaining <= 0:
                 return
             wall_time.sleep(min(.05, remaining))

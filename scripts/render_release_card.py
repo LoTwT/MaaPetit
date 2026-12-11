@@ -374,9 +374,9 @@ def render_release_card(
     from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
     reg_path = _find_cjk_font(bold=False)
-    bold_path = _find_cjk_font(bold=True) or reg_path
     if not reg_path:
         raise RuntimeError("No CJK font found on system (install fonts-noto-cjk on Linux or Microsoft YaHei on Windows)")
+    bold_path = _find_cjk_font(bold=True) or reg_path
 
     f_title = ImageFont.truetype(bold_path, 38)
     f_sub = ImageFont.truetype(reg_path, 20)

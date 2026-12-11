@@ -388,10 +388,25 @@ fn resolve_agent_exec_path(child_exec: &str, cwd: &str) -> PathBuf {
     resolve_agent_exec_path_with_env(child_exec, cwd, env_python.as_deref())
 }
 
-/// Windows 上 `child_exec` 已经是正确入口，不做跨平台回退。
+/// Windows release 保持 `resolve_child_exec_path` 原语义；
+/// debug 构建在缺少便携包 `./python/python.exe` 时按约定回退到 `.venv/Scripts/python.exe`。
 #[cfg(windows)]
 fn resolve_agent_exec_path(child_exec: &str, cwd: &str) -> PathBuf {
-    resolve_child_exec_path(child_exec, cwd)
+    let resolved = resolve_child_exec_path(child_exec, cwd);
+    #[cfg(debug_assertions)]
+    if !resolved.is_file()
+        && matches!(classify_child_exec(child_exec), ChildExecKind::RelativePath)
+        && is_python_executable(&resolved)
+    {
+        let root = Path::new(cwd);
+        for candidate in [".venv/Scripts/python.exe", "venv/Scripts/python.exe"] {
+            let path = root.join(candidate);
+            if path.is_file() {
+                return path;
+            }
+        }
+    }
+    resolved
 }
 
 /// Windows Application Control policy rejection (Smart App Control).

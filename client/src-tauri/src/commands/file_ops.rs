@@ -1744,6 +1744,13 @@ mod install_integrity_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn resolves_local_file_path_in_debug_repo_root() {
+        let resolved = super::resolve_local_file_path("interface.json").unwrap();
+        assert!(resolved.ends_with("interface.json"));
+        assert!(super::resolve_local_file_path("../escape.json").is_err());
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_requires_framework_library_only() {

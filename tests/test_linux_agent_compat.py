@@ -254,14 +254,6 @@ class LinuxSessionWaitTests(unittest.TestCase):
         session.wait(adapter, require_foreground=True)
         self.assertTrue(session.started)
 
-    def test_adapter_window_alive_falls_back_to_legacy_user32(self) -> None:
-        class Legacy:
-            user32 = SimpleNamespace(IsWindow=lambda hwnd: hwnd == 7)
-            hwnd = 7
-
-        self.assertTrue(tc_mod._adapter_window_alive(Legacy()))
-        self.assertFalse(tc_mod._adapter_window_alive(SimpleNamespace(user32=None, hwnd=None)))
-
     def test_runtime_disables_background_messages_on_linux(self) -> None:
         runtime = Runtime.__new__(Runtime)
         runtime.allow_background = True

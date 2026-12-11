@@ -8,6 +8,7 @@ always masked via `diagnostics.diagnostic_image(frame, full_frame=True)` before 
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import ctypes
 import ctypes.wintypes
 import datetime
@@ -17,14 +18,35 @@ import secrets
 import struct
 import threading
 import time
+from typing import TYPE_CHECKING, Any, Protocol
 import urllib.request
 from pathlib import Path
 
 import cv2
 import numpy as np
 
+from maapetit.agent.img_types import Frame
 from maapetit.agent.diagnostics import diagnostic_image
 from maapetit.paths import app_root
+
+if TYPE_CHECKING:
+    from maapetit.agent.coastal_vision import AimResult, FishShadow
+
+
+class _InfoController(Protocol):
+    @property
+    def info(self) -> object: ...
+
+
+class _AimSampler(Protocol):
+    def submit(
+        self,
+        frame: Frame | None,
+        event: str,
+        *,
+        meta: Mapping[str, Any] | None = None,
+        priority: bool | None = None,
+    ) -> object: ...
 
 ROOT = app_root()
 DAILY_SAMPLE_LIMIT = 10
@@ -73,7 +95,7 @@ _PRIORITY_SUB_EVENTS = frozenset({"pier_bypass_ok", "pier_bypass_blocked", "no_f
 _PROTECTED_META_KEYS = frozenset({"event", "lighting", "env", "scene", "gfx"})
 
 
-def embed_sample_metadata(jpeg_bytes: bytes, meta: dict | None) -> bytes:
+def embed_sample_metadata(jpeg_bytes: bytes, meta: Mapping[str, Any] | None) -> bytes:
     """Embed compact, PII-free ground-truth metadata into a standard JPEG COM (0xFFFE) segment."""
     if not meta or not jpeg_bytes.startswith(b"\xff\xd8") or not jpeg_bytes.endswith(b"\xff\xd9"):
         return jpeg_bytes
@@ -88,7 +110,7 @@ def embed_sample_metadata(jpeg_bytes: bytes, meta: dict | None) -> bytes:
     return b"\xff\xd8" + com_seg + jpeg_bytes[2:]
 
 
-def read_sample_metadata(jpeg_bytes: bytes) -> dict | None:
+def read_sample_metadata(jpeg_bytes: bytes) -> dict[str, Any] | None:
     """Read back ground-truth metadata embedded by `embed_sample_metadata`, or return None."""
     if not jpeg_bytes.startswith(b"\xff\xd8"):
         return None
@@ -123,7 +145,7 @@ def read_sample_metadata(jpeg_bytes: bytes) -> dict | None:
     return None
 
 
-def _scene_lighting_metrics(bgr: np.ndarray) -> tuple[str, float, float]:
+def _scene_lighting_metrics(bgr: Frame) -> tuple[str, float, float]:
     """Return `(lighting_bucket, mean_v, warm_diff)` from central non-HUD scene pixels."""
     h, w = bgr.shape[:2]
     y0, y1 = int(h * 0.13), int(h * 0.86)
@@ -152,7 +174,7 @@ def _scene_lighting_metrics(bgr: np.ndarray) -> tuple[str, float, float]:
     return (bucket, mean_v, warm_diff)
 
 
-def _scene_shore_palette(bgr: np.ndarray) -> dict | None:
+def _scene_shore_palette(bgr: Frame) -> dict[str, Any] | None:
     """Summarize non-blue land/shore color distribution to separate biomes (e.g. 禾夏草滩 / 塔法暖岸 / 雪岛)."""
     h, w = bgr.shape[:2]
     y0, y1 = int(h * 0.14), int(h * 0.86)
@@ -196,7 +218,7 @@ def _decode_preset_flag(raw_val: int) -> tuple[int, bool]:
     return (val, False)
 
 
-def _read_game_graphics_settings() -> dict | None:
+def _read_game_graphics_settings() -> dict[str, Any] | None:
     """Read strictly non-PII PC graphics/resolution preferences from 《星布谷地》 registry."""
     if os.name != "nt":
         return None
@@ -205,7 +227,7 @@ def _read_game_graphics_settings() -> dict | None:
     except Exception:
         return None
 
-    out: dict = {}
+    out: dict[str, Any] = {}
     res_w: int | None = None
     res_h: int | None = None
     try:
@@ -342,7 +364,7 @@ def _is_windows_hdr_enabled() -> bool | None:
         return None
 
 
-def _read_controller_hdr_info(controller) -> tuple[bool | None, bool | None]:
+def _read_controller_hdr_info(controller: _InfoController | None) -> tuple[bool | None, bool | None]:
     """Read `(hdr_monitor_active, hdr_tonemap)` booleans from `controller.info` if available."""
     if controller is None:
         return None, None
@@ -360,9 +382,9 @@ def _read_controller_hdr_info(controller) -> tuple[bool | None, bool | None]:
     )
 
 
-def collect_environment_metadata(controller=None) -> dict:
+def collect_environment_metadata(controller: _InfoController | None = None) -> dict[str, Any]:
     """Collect compact, strictly PII-free graphics & display context for sample telemetry."""
-    out: dict = {}
+    out: dict[str, Any] = {}
     gfx = _read_game_graphics_settings()
     if gfx:
         out["gfx"] = gfx
@@ -380,7 +402,7 @@ def _current_app_version() -> str:
     return os.environ.get("PI_MAAPETIT_APP_VERSION", "").strip()[:32]
 
 
-def _load_quota_state(path: Path, *, version: str | None = None) -> dict:
+def _load_quota_state(path: Path, *, version: str | None = None) -> dict[str, Any]:
     today = datetime.date.today().isoformat()
     cur_ver = _current_app_version() if version is None else str(version).strip()[:32]
     try:
@@ -432,7 +454,7 @@ def _is_priority_sample(
     event: str,
     lighting: str,
     *,
-    meta: dict | None = None,
+    meta: Mapping[str, Any] | None = None,
     hour: int | None = None,
     explicit_priority: bool | None = None,
 ) -> bool:
@@ -461,7 +483,7 @@ def _is_priority_sample(
     return False
 
 
-def _throttle_policy(event: str, meta: dict | None) -> tuple[str, int, float]:
+def _throttle_policy(event: str, meta: Mapping[str, Any] | None) -> tuple[str, int, float]:
     """Return `(throttle_key, max_per_run, cooldown_sec)` for per-run rate limiting."""
     sub = str(meta.get("sub_event") or "").strip() if meta else ""
     fk = str(meta.get("frame_kind") or "").strip() if meta else ""
@@ -502,13 +524,13 @@ def _throttle_policy(event: str, meta: dict | None) -> tuple[str, int, float]:
 
 def _upload_masked_frame(
     url: str,
-    frame: np.ndarray,
+    frame: Frame,
     event: str,
     lighting: str,
     version: str,
     client_id: str,
-    meta: dict | None = None,
-    env_cache: dict | None = None,
+    meta: Mapping[str, Any] | None = None,
+    env_cache: Mapping[str, Any] | None = None,
 ) -> None:
     try:
         masked, masked_box = diagnostic_image(frame, full_frame=True)
@@ -520,7 +542,7 @@ def _upload_masked_frame(
         payload = buf.tobytes()
         fh, fw = frame.shape[:2]
         _, mean_v, warm_diff = _scene_lighting_metrics(frame)
-        env_info: dict = {
+        env_info: dict[str, Any] = {
             "frame_wh": [int(fw), int(fh)],
             "hour": int(datetime.datetime.now().hour),
         }
@@ -529,14 +551,14 @@ def _upload_masked_frame(
             env_info["hdr"] = bool(base_env["hdr"])
         if "hdr_tonemap" in base_env:
             env_info["hdr_tonemap"] = bool(base_env["hdr_tonemap"])
-        scene_info: dict = {
+        scene_info: dict[str, Any] = {
             "mean_v": round(float(mean_v), 1),
             "warm_diff": round(float(warm_diff), 1),
         }
         shore = _scene_shore_palette(frame)
         if shore is not None:
             scene_info["shore"] = shore
-        enriched: dict = {
+        enriched: dict[str, Any] = {
             "event": event,
             "lighting": lighting,
             "env": env_info,
@@ -579,7 +601,8 @@ class CoastalSampleCollector:
         *,
         mode: str = "coastal",
         quota_path: Path = _QUOTA_FILE,
-        controller=None,
+        controller: _InfoController | None = None,
+        enabled: bool | None = None,
     ) -> None:
         enabled_env = os.environ.get("PI_MAAPETIT_COASTAL_SAMPLES", "0").strip()
         dev_env = os.environ.get("PI_MAAPETIT_DEV_MODE", "0").strip()
@@ -590,9 +613,13 @@ class CoastalSampleCollector:
         self.quota_path = quota_path
         self.controller = controller
         self.enabled = (
-            enabled_env == "1"
-            and dev_env != "1"
-            and url.startswith("https://")
+            bool(enabled)
+            if enabled is not None
+            else (
+                enabled_env == "1"
+                and dev_env != "1"
+                and url.startswith("https://")
+            )
         )
         self._event_counts: dict[str, int] = {}
         self._last_event_at: dict[str, float] = {}
@@ -601,16 +628,15 @@ class CoastalSampleCollector:
         self._last_bucket: str | None = None
         self._last_v: float | None = None
         self._last_warm: float | None = None
-        self._env_cache: dict | None = None
+        self._env_cache: dict[str, Any] | None = None
 
     def submit(
         self,
-        frame: np.ndarray | None,
+        frame: Frame | None,
         event: str,
         *,
-        meta: dict | None = None,
+        meta: Mapping[str, Any] | None = None,
         priority: bool | None = None,
-        controller=None,
     ) -> bool:
         """Queue a single UID-masked frame if opt-in, per-run caps, and daily quota allow."""
         if not self.enabled or frame is None or frame.size == 0 or event not in _VALID_EVENTS:
@@ -624,7 +650,7 @@ class CoastalSampleCollector:
             return False
 
         bucket, mean_v, warm_diff = _scene_lighting_metrics(frame)
-        meta_copy: dict = dict(meta) if meta else {}
+        meta_copy: dict[str, Any] = dict(meta) if meta else {}
         meta_copy.setdefault("mode", self.mode)
         is_priority = _is_priority_sample(
             event,
@@ -650,18 +676,13 @@ class CoastalSampleCollector:
             self._last_v = mean_v
             self._last_warm = warm_diff
 
-        eff_controller = self.controller if controller is None else controller
         if self._env_cache is None:
-            self._env_cache = (
-                collect_environment_metadata(controller=eff_controller)
-                if eff_controller is not None
-                else collect_environment_metadata()
-            )
+            self._env_cache = collect_environment_metadata(controller=self.controller)
         snapshot = frame.copy()
         env_copy = dict(self._env_cache)
-        if eff_controller is not None:
+        if self.controller is not None:
             # 每次上报刷新动态 HDR 状态，确保切屏或运行时切换模式后元数据不陈旧。
-            mon_hdr, tonemap = _read_controller_hdr_info(eff_controller)
+            mon_hdr, tonemap = _read_controller_hdr_info(self.controller)
             if mon_hdr is not None:
                 env_copy["hdr"] = mon_hdr
             if tonemap is not None:
@@ -675,9 +696,9 @@ class CoastalSampleCollector:
         thread.start()
         return True
 
-    def maybe_capture_lighting_shift(self, frame: np.ndarray | None) -> bool:
+    def maybe_capture_lighting_shift(self, frame: Frame) -> bool:
         """Capture a sample if >= 15 min elapsed and weather/time-of-day lighting shifted."""
-        if not self.enabled or frame is None or frame.size == 0:
+        if not self.enabled or frame.size == 0:
             return False
         now = time.monotonic()
         if now - self._last_climate_check_at < LIGHTING_CHECK_INTERVAL_SEC:
@@ -699,42 +720,42 @@ class CoastalSampleCollector:
 
 
 def submit_aim_samples(
-    sampler,
-    aim_res,
+    sampler: _AimSampler,
+    aim_res: AimResult,
     *,
-    pre_aim_frame: np.ndarray | None = None,
-    target=None,
+    pre_aim_frame: Frame | None,
+    target: FishShadow | None = None,
     bite_outcome: str | None = None,
     catch_name: str | None = None,
     catch_rarity: str | None = None,
     catch_badge_bgr: tuple[int, int, int] | list[int] | None = None,
-    extra_meta: dict | None = None,
+    extra_meta: Mapping[str, Any] | None = None,
 ) -> None:
     """Submit paired pre-aim & reticle-state samples from an `AimResult` with unified metadata."""
-    if sampler is None or aim_res is None or aim_res.status in ("stamina", "stopped"):
+    if aim_res.status in ("stamina", "stopped"):
         return
 
-    meta: dict = {}
+    meta: dict[str, Any] = {}
     if target is not None:
         meta["target_xy"] = [round(float(target.cx), 1), round(float(target.cy), 1)]
         meta["box"] = [int(v) for v in target.box]
         meta["area_px"] = int(target.area_px)
         src = str(aim_res.target_source or target.source)
         meta["source"] = src
-        meta["is_gold"] = bool(target.is_gold or getattr(aim_res, "target_is_gold", False))
+        meta["is_gold"] = bool(target.is_gold or aim_res.target_is_gold)
         if target.source in ("ai_fish", "ai_gold"):
             meta["ai_conf"] = round(float(target.peak_contrast) / 100.0, 3)
-        elif getattr(aim_res, "target_conf", None) is not None:
+        elif aim_res.target_conf is not None:
             meta["ai_conf"] = round(float(aim_res.target_conf), 3)
     else:
-        if getattr(aim_res, "target_box", None) is not None:
+        if aim_res.target_box is not None:
             bx, by, bw, bh = aim_res.target_box
             meta["box"] = [int(bx), int(by), int(bw), int(bh)]
             meta["target_xy"] = [round(bx + bw * 0.5, 1), round(by + bh * 0.5, 1)]
         if aim_res.target_source:
             meta["source"] = str(aim_res.target_source)
-        meta["is_gold"] = bool(getattr(aim_res, "target_is_gold", False))
-        if getattr(aim_res, "target_conf", None) is not None:
+        meta["is_gold"] = bool(aim_res.target_is_gold)
+        if aim_res.target_conf is not None:
             meta["ai_conf"] = round(float(aim_res.target_conf), 3)
 
     if aim_res.drop_xy is not None:
@@ -777,7 +798,7 @@ def submit_aim_samples(
                 priority=True if meta.get("gold_mismatch") else None,
             )
         if aim_res.aim_frame is not None and aim_res.drop_xy is not None:
-            ret_info: dict = {
+            ret_info: dict[str, Any] = {
                 "state": "hit",
                 "xy": [int(aim_res.drop_xy[0]), int(aim_res.drop_xy[1])],
             }
@@ -800,8 +821,8 @@ def submit_aim_samples(
                     meta={**cancel_meta, "frame_kind": "pre_aim"},
                     priority=True,
                 )
-            miss_frame = getattr(aim_res, "miss_frame", None)
-            miss_xy = getattr(aim_res, "miss_xy", None)
+            miss_frame = aim_res.miss_frame
+            miss_xy = aim_res.miss_xy
             if miss_frame is not None and miss_xy is not None:
                 sampler.submit(
                     miss_frame,
@@ -822,8 +843,8 @@ def submit_aim_samples(
             )
     elif aim_res.status == "fallback_cast":
         if aim_res.rejected_sources:
-            miss_frame = getattr(aim_res, "miss_frame", None)
-            miss_xy = getattr(aim_res, "miss_xy", None)
+            miss_frame = aim_res.miss_frame
+            miss_xy = aim_res.miss_xy
             src_frame = miss_frame if miss_frame is not None else pre_aim_frame
             fk = "reticle_miss" if miss_frame is not None else "pre_aim"
             miss_meta = {
@@ -836,8 +857,8 @@ def submit_aim_samples(
             if src_frame is not None:
                 sampler.submit(src_frame, "reticle_miss", meta=miss_meta, priority=True)
 
-    red_frame = getattr(aim_res, "red_frame", None)
-    red_xy = getattr(aim_res, "red_xy", None)
+    red_frame = aim_res.red_frame
+    red_xy = aim_res.red_xy
     if red_frame is not None and red_xy is not None:
         sampler.submit(
             red_frame,

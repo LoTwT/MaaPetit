@@ -238,9 +238,10 @@ pub fn get_exe_directory() -> Result<PathBuf, String> {
     {
         // Lets a debug build run against a separate home, such as sample data for screenshots.
         if let Some(home) = std::env::var_os("MAAPETIT_DEV_HOME") {
-            return Ok(PathBuf::from(home));
+            return Ok(normalize_path(&PathBuf::from(home).to_string_lossy()));
         }
-        Ok(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."))
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        Ok(normalize_path(&repo_root.to_string_lossy()))
     }
     #[cfg(not(debug_assertions))]
     {
@@ -252,9 +253,44 @@ pub fn get_exe_directory() -> Result<PathBuf, String> {
     }
 }
 
-/// 获取可执行文件所在目录下的 maafw 子目录
+#[cfg(debug_assertions)]
+fn find_venv_maafw_dir(root: &std::path::Path, library: &str) -> Option<PathBuf> {
+    for venv in [".venv", "venv"] {
+        #[cfg(windows)]
+        {
+            let candidate = root.join(venv).join("Lib/site-packages/maa/bin");
+            if candidate.join(library).is_file() {
+                return Some(candidate);
+            }
+        }
+        #[cfg(not(windows))]
+        if let Ok(entries) = std::fs::read_dir(root.join(venv).join("lib")) {
+            for entry in entries.flatten() {
+                let candidate = entry.path().join("site-packages/maa/bin");
+                if candidate.join(library).is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 获取可执行文件所在目录下的 maafw 子目录；
+/// debug 构建下若缺少主动态库，按约定回退到 `.venv` 中 `uv sync` 安装的 `maa/bin`。
 pub fn get_maafw_dir() -> Result<PathBuf, String> {
-    Ok(get_exe_directory()?.join("maafw"))
+    let exe_dir = get_exe_directory()?;
+    let default_dir = exe_dir.join("maafw");
+    #[cfg(debug_assertions)]
+    {
+        let library = maa_library_filename();
+        if !default_dir.join(library).is_file() {
+            if let Some(venv_bin) = find_venv_maafw_dir(&exe_dir, library) {
+                return Ok(venv_bin);
+            }
+        }
+    }
+    Ok(default_dir)
 }
 
 /// MaaFramework 在当前平台的主动态库文件名。

@@ -6,16 +6,19 @@ Kept in a registration-free module so both `action/fishing.py` and
 from __future__ import annotations
 
 from collections import Counter, deque
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 import math
 from pathlib import Path
 import re
+from typing import TYPE_CHECKING, Protocol
 
 import cv2
 import numpy as np
 
-from maapetit.agent.daily.runtime import RESOURCE
+from maapetit.agent.img_types import Frame
+from maapetit.agent.daily.runtime import FULL_ROI, OCRHit, RESOURCE
+from maapetit.agent import debug_hud
 from maapetit.agent.fish_rarity import (
     ALL_KNOWN_FISH_NAMES,
     CHINESE_FISH_ALIASES,
@@ -27,26 +30,56 @@ from maapetit.agent.fish_rarity import (
 )
 from maapetit.agent.game_view import scale_bottom_anchored_roi
 
+if TYPE_CHECKING:
+    from maapetit.agent.coastal_vision import CastReticle
+    from maapetit.agent.daily.exploration import DialogueDetector, DialogueHit
+    from maapetit.agent.daily.runtime import Runtime
+    from maapetit.agent.food_vision import OCRHitLike
+    from maapetit.agent.navigation.controller import ForegroundInput
 
-BAG_FULL_KEYWORDS = (
-    "背包已满", "背包空间不足", "背包满了", "鱼竿损坏", "工具耐久", "鱼饵不足", "没有鱼饵",
-    "backpack is full", "inventory is full", "bag is full", "not enough space in your backpack",
-    "fishing rod is broken", "out of bait",
-)
-NO_STAMINA_KEYWORDS = (
-    "没有力气", "无法使用工具", "食用食物", "体力不足", "饱食度不足",
-    "out of strength", "not enough strength",
-)
-REJECT_CAST_KEYWORDS = (
-    "离水面近一点", "无法钓鱼", "不可钓鱼", "不能钓鱼", "太远",
-    "bobber is out of position",
-)
-# The red-line warning says "about to snap". Match completed actions only.
-LINE_SNAP_KEYWORDS = (
-    "鱼线断了", "鱼线崩断", "断线", "鱼跑了", "逃走了", "脱钩",
-    "line has snapped", "line snapped", "line has broken", "line broke",
-    "fish got away", "fish escaped", "fish has escaped",
-)
+
+class _OcrRuntime(Protocol):
+    def ocr(
+        self,
+        *,
+        roi: Sequence[int] = ...,
+        frame: Frame | None = None,
+    ) -> Sequence[OCRHit]: ...
+
+
+class _CatchOcrRuntime(_OcrRuntime, Protocol):
+    @property
+    def capture_vertical_scale(self) -> float: ...
+    def capture(self) -> Frame: ...
+
+
+class _DialogueSettleRuntime(Protocol):
+    @property
+    def capture_vertical_scale(self) -> float: ...
+    @property
+    def stopped(self) -> bool: ...
+    def sleep(self, seconds: float) -> None: ...
+    def capture(self) -> Frame: ...
+
+
+class _FinishCatchDialogueRuntime(_CatchOcrRuntime, _DialogueSettleRuntime, Protocol):
+    def press_key(self, target: str | int, *, post_delay: float = ...) -> bool: ...
+
+
+class _RetractRuntime(Protocol):
+    @property
+    def stopped(self) -> bool: ...
+    def sleep(self, seconds: float) -> None: ...
+    def capture(self) -> Frame: ...
+
+
+class _InfoController(Protocol):
+    @property
+    def info(self) -> object: ...
+
+
+MULTIPLAYER_VITALITY_EXHAUSTED_KEYWORDS = ("联机生机值已耗尽",)
+NO_STAMINA_KEYWORDS = ("没有力气时无法使用工具", "out of strength")
 BLOCKING_OVERLAY_PROMPT_KEYWORDS = (
     "点击任意处领取奖励",
     "点击任意位置领取奖励",
@@ -84,14 +117,6 @@ BLOCKING_MONTHLY_CARD_CLAIM_KEYWORDS = (
     "点击屏幕领取",
     "点击领取奖励",
     "领取今日奖励",
-)
-BLOCKING_OVERLAY_TITLE_KEYWORDS = (
-    "种星月卡每日福利",
-    "种星月卡",
-    "月卡每日福利",
-    "每日福利",
-    "获得物品",
-    "恭喜获得",
 )
 BLOCKING_PURCHASE_FORBID_KEYWORDS = ("购买", "充值", "支付")
 BLOCKING_OVERLAY_FORBID_KEYWORDS = ("购买", "续费", "充值", "支付", "前往", "退出游戏", "确定退出")
@@ -243,7 +268,7 @@ class CatchOcrResult:
 
 def is_radiant_catch_text(texts: Iterable[str]) -> bool:
     """Return True when catch OCR lines indicate a radiant (`焕彩`) individual."""
-    lines = [t for t in texts if isinstance(t, str)]
+    lines = list(texts)
     joined = "".join("".join(lines).split()).replace("煥", "焕").replace("發", "发")
     if any(kw in joined for kw in _RADIANT_KEYWORDS):
         return True
@@ -318,7 +343,7 @@ def extract_catch_info(
     observed_rarity: str | None = None,
 ) -> CatchOcrResult:
     """Extract fish species name and radiant (`焕彩`) flag from dialogue or toast OCR lines."""
-    lines = [t.strip() for t in texts if isinstance(t, str) and t.strip()]
+    lines = [t.strip() for t in texts if t.strip()]
     if not lines:
         return CatchOcrResult()
 
@@ -463,19 +488,14 @@ def extract_catch_info(
     return CatchOcrResult(name=None, is_radiant=is_radiant)
 
 
-def extract_catch_name(texts: Iterable[str], *, dialogue_only: bool = False) -> str | None:
-    """Extract a clean fish/item name from catch dialogue or left-HUD gain toast OCR lines."""
-    return extract_catch_info(texts, dialogue_only=dialogue_only).name
-
-
-def score_catch_toast_frame(frame: np.ndarray | None) -> float:
+def score_catch_toast_frame(frame: Frame) -> float:
     """Fast (<0.1ms), rarity-color-invariant score for the left-side fish gain toast (1280x720).
 
     The toast appears right as the fish is lifted out of the water (~1.7–2.1s *before*
     the bottom-right idle `Tab` HUD returns) and lasts ~0.85–0.95s, so capturing it
     during `run_reel_loop` is essential for reliable fish-name OCR.
     """
-    if frame is None or getattr(frame, "ndim", 0) != 3:
+    if frame.ndim != 3:
         return 0.0
     h, w = frame.shape[:2]
     if w != 1280 or h != 720:
@@ -523,7 +543,7 @@ _TOAST_BADGE_RING_MASK = (_TOAST_BADGE_DIST >= 14.0) & (_TOAST_BADGE_DIST <= 19.
 
 
 def classify_catch_toast_rarity(
-    frame: np.ndarray | None,
+    frame: Frame,
     *,
     center_y: int = _TOAST_BADGE_CY,
 ) -> tuple[str, tuple[int, int, int] | None]:
@@ -534,7 +554,7 @@ def classify_catch_toast_rarity(
     and `median_bgr` is the `(B, G, R)` median of the badge background annulus
     for offline telemetry verification.
     """
-    if frame is None or getattr(frame, "ndim", 0) != 3:
+    if frame.ndim != 3:
         return ("unknown", None)
     h, w = frame.shape[:2]
     if w != 1280 or h != 720:
@@ -594,10 +614,10 @@ def classify_catch_toast_rarity(
 
 
 def inspect_catch_toast_rarity(
-    toast_frames: Sequence[np.ndarray] = (),
+    toast_frames: Sequence[Frame] = (),
 ) -> tuple[str | None, tuple[int, int, int] | None]:
     """Return `(rarity, median_bgr)` from the highest-scoring buffered catch toast frame."""
-    best_frame: np.ndarray | None = None
+    best_frame: Frame | None = None
     best_score = 0.0
     for frame in toast_frames:
         sc = score_catch_toast_frame(frame)
@@ -610,7 +630,7 @@ def inspect_catch_toast_rarity(
 
 
 def filter_catch_ocr_hits(
-    hits: Sequence,
+    hits: Sequence[OCRHit],
     *,
     roi: tuple[int, int, int, int],
     min_score: float = CATCH_TOAST_MIN_OCR_SCORE,
@@ -621,25 +641,23 @@ def filter_catch_ocr_hits(
     if single_line:
         accepted_single: list[tuple[float, str]] = []
         for hit in hits:
-            text = getattr(hit, "text", None)
-            if not isinstance(text, str) or not text.strip():
+            text = hit.text.strip()
+            if not text:
                 continue
-            score = float(getattr(hit, "score", 1.0) or 0.0)
+            score = float(hit.score)
             if score < min_score:
                 continue
-            box = getattr(hit, "box", None)
-            if isinstance(box, (tuple, list)) and len(box) == 4:
-                bx, _by, bw, bh = map(int, box)
-                # MaaFramework PaddleOCR returns box == full ROI when text detection finds nothing.
-                if abs(bw - rw) <= 4 and abs(bh - rh) <= 4 and bh >= 44:
-                    continue
-                if bh < 10 or bh > 46:
-                    continue
-                # Left-side gain toast text is anchored right beside the circular fish icon (x≈67..78);
-                # reject mid-screen player/world labels captured by the widened English toast ROI.
-                if rw >= 120 and bx > rx + 44:
-                    continue
-            accepted_single.append((score, text.strip()))
+            bx, _by, bw, bh = hit.box
+            # MaaFramework PaddleOCR returns box == full ROI when text detection finds nothing.
+            if abs(bw - rw) <= 4 and abs(bh - rh) <= 4 and bh >= 44:
+                continue
+            if bh < 10 or bh > 46:
+                continue
+            # Left-side gain toast text is anchored right beside the circular fish icon (x≈67..78);
+            # reject mid-screen player/world labels captured by the widened English toast ROI.
+            if rw >= 120 and bx > rx + 44:
+                continue
+            accepted_single.append((score, text))
         accepted_single.sort(key=lambda item: item[0], reverse=True)
         return [text for _, text in accepted_single]
 
@@ -648,20 +666,17 @@ def filter_catch_ocr_hits(
     # center, then sort left-to-right within each row.
     accepted_dialogue: list[tuple[float, int, int, str]] = []
     for hit in hits:
-        text = getattr(hit, "text", None)
-        if not isinstance(text, str) or not text.strip():
+        text = hit.text.strip()
+        if not text:
             continue
-        score = float(getattr(hit, "score", 1.0) or 0.0)
+        score = float(hit.score)
         if score < min_score:
             continue
-        box = getattr(hit, "box", None)
-        bx, by, bh = 0, 0, 24
-        if isinstance(box, (tuple, list)) and len(box) == 4:
-            bx, by, bw, bh = map(int, box)
-            if abs(bw - rw) <= 4 and abs(bh - rh) <= 4 and bh >= 44:
-                continue
+        bx, by, bw, bh = hit.box
+        if abs(bw - rw) <= 4 and abs(bh - rh) <= 4 and bh >= 44:
+            continue
         cy = by + bh * 0.5
-        accepted_dialogue.append((cy, bx, max(bh, 12), text.strip()))
+        accepted_dialogue.append((cy, bx, max(bh, 12), text))
 
     accepted_dialogue.sort(key=lambda item: (item[0], item[1]))
     rows: list[list[tuple[float, int, int, str]]] = []
@@ -682,12 +697,10 @@ def filter_catch_ocr_hits(
     return ordered
 
 
-def _read_catch_dialogue(runtime, frame: np.ndarray | None) -> CatchOcrResult:
-    if frame is None:
-        return CatchOcrResult()
+def _read_catch_dialogue(runtime: _CatchOcrRuntime, frame: Frame) -> CatchOcrResult:
     roi = scale_bottom_anchored_roi(
         DIALOGUE_TEXT_ROI,
-        getattr(runtime, "capture_vertical_scale", 1.0),
+        runtime.capture_vertical_scale,
         pad_y=4,
     )
     texts = filter_catch_ocr_hits(
@@ -700,22 +713,20 @@ def _read_catch_dialogue(runtime, frame: np.ndarray | None) -> CatchOcrResult:
 
 
 def recognize_catch_info(
-    runtime,
+    runtime: _CatchOcrRuntime,
     *,
-    dialogue_frame: np.ndarray | None = None,
-    toast_frames: Sequence[np.ndarray] = (),
+    dialogue_frame: Frame | None = None,
+    toast_frames: Sequence[Frame] = (),
     live_fallback: bool = True,
 ) -> CatchOcrResult:
     """Recognize fish name & radiant (`焕彩`) flag from new-catch dialogue or buffered toast frames."""
-    dialogue_info = _read_catch_dialogue(runtime, dialogue_frame)
+    dialogue_info = _read_catch_dialogue(runtime, dialogue_frame) if dialogue_frame is not None else CatchOcrResult()
     best_name: str | None = dialogue_info.name
     is_radiant = dialogue_info.is_radiant
     if _is_known_fish_name(best_name):
         return CatchOcrResult(name=best_name, is_radiant=is_radiant)
 
     for frame in toast_frames:
-        if frame is None:
-            continue
         frame_rarity: str | None = None
         if score_catch_toast_frame(frame) > 0.0:
             rarity, _ = classify_catch_toast_rarity(frame)
@@ -736,7 +747,7 @@ def recognize_catch_info(
 
     # Secondary check on wider stacked-toast ROI (top buffered frame only) in case a 2nd item
     # shifted the fish toast upward.
-    if toast_frames and toast_frames[0] is not None:
+    if toast_frames:
         s_hits = runtime.ocr(roi=CATCH_TOAST_STACK_ROI, frame=toast_frames[0])
         s_texts = filter_catch_ocr_hits(
             s_hits,
@@ -752,34 +763,27 @@ def recognize_catch_info(
 
     if live_fallback and best_name is None:
         live = runtime.capture()
-        if live is not None:
-            l_hits = runtime.ocr(roi=CATCH_TOAST_ROI, frame=live)
-            l_texts = filter_catch_ocr_hits(
-                l_hits,
-                roi=CATCH_TOAST_ROI,
-                min_score=CATCH_TOAST_MIN_OCR_SCORE,
-                single_line=True,
-            )
-            info = extract_catch_info(l_texts)
-            is_radiant = is_radiant or info.is_radiant
-            if _is_known_fish_name(info.name):
-                return CatchOcrResult(name=info.name, is_radiant=is_radiant)
+        l_hits = runtime.ocr(roi=CATCH_TOAST_ROI, frame=live)
+        l_texts = filter_catch_ocr_hits(
+            l_hits,
+            roi=CATCH_TOAST_ROI,
+            min_score=CATCH_TOAST_MIN_OCR_SCORE,
+            single_line=True,
+        )
+        info = extract_catch_info(l_texts)
+        is_radiant = is_radiant or info.is_radiant
+        if _is_known_fish_name(info.name):
+            return CatchOcrResult(name=info.name, is_radiant=is_radiant)
     return CatchOcrResult(name=best_name, is_radiant=is_radiant)
 
 
 def _dialogue_text_changed(
-    prev_frame: np.ndarray | None,
-    curr_frame: np.ndarray | None,
+    prev_frame: Frame,
+    curr_frame: Frame,
     vertical_scale: float = 1.0,
 ) -> bool | None:
-    """Return True/False when comparing real dialogue ROI pixels, or None for non-image stubs."""
-    if (
-        prev_frame is None
-        or curr_frame is None
-        or getattr(prev_frame, "ndim", 0) != 3
-        or getattr(curr_frame, "ndim", 0) != 3
-        or prev_frame.shape != curr_frame.shape
-    ):
+    """Return True/False when comparing real dialogue ROI pixels, or None for mismatched shapes."""
+    if prev_frame.ndim != 3 or curr_frame.ndim != 3 or prev_frame.shape != curr_frame.shape:
         return None
     x, y, w, h = scale_bottom_anchored_roi(DIALOGUE_TEXT_ROI, vertical_scale, pad_y=4)
     fh, fw = curr_frame.shape[:2]
@@ -794,28 +798,24 @@ def _dialogue_text_changed(
 
 
 def wait_for_catch_dialogue_settle(
-    runtime,
-    detect_dialogue,
-    frame: np.ndarray | None,
-    hit=None,
+    runtime: _DialogueSettleRuntime,
+    detect_dialogue: Callable[[Frame], DialogueHit | None],
+    frame: Frame,
+    hit: DialogueHit | None = None,
     *,
     max_polls: int = 12,
     poll_s: float = 0.18,
-) -> tuple[np.ndarray | None, object]:
+) -> tuple[Frame, DialogueHit | None]:
     """Wait until a catch/radiant dialogue finishes typewriter animation before OCRing it."""
-    if frame is None or not callable(detect_dialogue):
-        return frame, hit
     if hit is None:
         hit = detect_dialogue(frame)
-    v_scale = getattr(runtime, "capture_vertical_scale", 1.0)
+    v_scale = runtime.capture_vertical_scale
     stable_streak = 0
     for poll_idx in range(max_polls):
-        if getattr(hit, "kind", None) != "typing" or getattr(runtime, "stopped", False):
+        if hit is None or hit.kind != "typing" or runtime.stopped:
             break
         runtime.sleep(poll_s)
         newer = runtime.capture()
-        if newer is None:
-            continue
         newer_hit = detect_dialogue(newer)
         if newer_hit is None:
             # Dialogue vanished while waiting (e.g. user dismissed it); keep the last bubble frame.
@@ -823,7 +823,7 @@ def wait_for_catch_dialogue_settle(
             break
         changed = _dialogue_text_changed(frame, newer, vertical_scale=v_scale)
         frame, hit = newer, newer_hit
-        if getattr(hit, "kind", None) != "typing":
+        if hit.kind != "typing":
             break
         if changed is False:
             stable_streak += 1
@@ -835,17 +835,17 @@ def wait_for_catch_dialogue_settle(
 
 
 def finish_catch_dialogue(
-    runtime,
+    runtime: _FinishCatchDialogueRuntime,
     vision: FishingVision,
-    detect_dialogue,
+    detect_dialogue: Callable[[Frame], DialogueHit | None],
     *,
-    dialogue_frame: np.ndarray | None = None,
-    toast_frames: Sequence[np.ndarray] = (),
+    dialogue_frame: Frame | None = None,
+    toast_frames: Sequence[Frame] = (),
     harvest_counts: Counter[str] | None = None,
 ) -> CatchOcrResult:
     """Read every catch page before dismissing it and accumulate a single catch result."""
     frame = dialogue_frame if dialogue_frame is not None else runtime.capture()
-    hit = detect_dialogue(frame) if frame is not None else None
+    hit = detect_dialogue(frame)
     name = None
     radiant = False
     for _ in range(8):
@@ -863,11 +863,11 @@ def finish_catch_dialogue(
         if runtime.stopped:
             break
         frame = runtime.capture()
-        hit = detect_dialogue(frame) if frame is not None else None
+        hit = detect_dialogue(frame)
         if hit is None and not is_idle_hud(vision, frame):
             runtime.sleep(0.35)
             frame = runtime.capture()
-            hit = detect_dialogue(frame) if frame is not None else None
+            hit = detect_dialogue(frame)
         if hit is None:
             break
 
@@ -884,22 +884,6 @@ def finish_catch_dialogue(
     if name:
         harvest_counts[name] += 1
     return CatchOcrResult(name=name, is_radiant=radiant)
-
-
-def recognize_catch_name(
-    runtime,
-    *,
-    dialogue_frame: np.ndarray | None = None,
-    toast_frames: Sequence[np.ndarray] = (),
-    live_fallback: bool = True,
-) -> str | None:
-    """Recognize the caught fish name from new-catch dialogue or buffered reel toast frames."""
-    return recognize_catch_info(
-        runtime,
-        dialogue_frame=dialogue_frame,
-        toast_frames=toast_frames,
-        live_fallback=live_fallback,
-    ).name
 
 
 def format_harvest_summary(
@@ -958,7 +942,6 @@ TOOL_TAB_CC_THRESHOLD = 0.75
 TOOL_TAB_SQ_THRESHOLD = 0.75
 ROD_ACTION_CC_THRESHOLD = 0.62
 ROD_ACTION_SCALES = (1.0, 0.95, 0.90, 0.85)
-FULLSCREEN_ROD_SCALES = ROD_ACTION_SCALES
 WHEEL_ROD_SCALES = (1.05, 1.0, 0.95, 0.90, 0.85)
 DIM_ROD_MIN_BRIGHTNESS = 170
 DIM_ROD_CC_THRESHOLD = 0.80
@@ -1000,13 +983,9 @@ class ReelResult:
     outcome: str  # "caught" | "new_catch" | "timeout" | "focus_lost" | "stopped"
     red_events: int
     used_background: bool
-    dialogue_frame: np.ndarray | None = None
-    catch_toast_frames: tuple[np.ndarray, ...] = ()
+    dialogue_frame: Frame | None = None
+    catch_toast_frames: tuple[Frame, ...] = ()
     toast_detected: bool = False
-
-    @property
-    def catch_toast_frame(self) -> np.ndarray | None:
-        return self.catch_toast_frames[0] if self.catch_toast_frames else None
 
 
 def _lines_compatible(
@@ -1105,9 +1084,9 @@ class RoundLineLock:
         return self.region
 
 
-def tool_tab_match_scores(frame: np.ndarray, template: np.ndarray) -> tuple[float, float]:
+def tool_tab_match_scores(frame: Frame, template: Frame) -> tuple[float, float]:
     """Match the idle Tab badge, allowing the equipped tool to change above the keycap."""
-    def scores(crop: np.ndarray, tpl: np.ndarray) -> tuple[float, float]:
+    def scores(crop: Frame, tpl: Frame) -> tuple[float, float]:
         th, tw = tpl.shape[:2]
         if crop.shape[0] < th or crop.shape[1] < tw:
             return (0.0, 0.0)
@@ -1143,16 +1122,16 @@ class FishingVision:
     def __init__(self, image_root: Path = RESOURCE / "image" / "fishing", *, fullscreen: bool = False):
         self._fullscreen = fullscreen
         self._image_root = image_root
-        self._bite_templates: list[tuple[float, np.ndarray]] = []
-        self._bite_templates_half: list[tuple[float, np.ndarray]] = []
+        self._bite_templates: list[tuple[float, Frame]] = []
+        self._bite_templates_half: list[tuple[float, Frame]] = []
         self._max_bite_dim: int = 32
-        self._tool_tab: np.ndarray | None = None
-        self._rod_action_templates: list[np.ndarray] = []
-        self._wheel_rod_mask: np.ndarray | None = None
-        self._wheel_rod_templates: list[np.ndarray] = []
+        self._tool_tab: Frame | None = None
+        self._rod_action_templates: list[Frame] = []
+        self._wheel_rod_mask: Frame | None = None
+        self._wheel_rod_templates: list[Frame] = []
         self._load_templates()
 
-    def _load_bgr(self, filename: str) -> np.ndarray | None:
+    def _load_bgr(self, filename: str) -> Frame | None:
         path = self._image_root / filename
         if not path.is_file():
             return None
@@ -1161,7 +1140,7 @@ class FishingVision:
             return None
         return np.ascontiguousarray(raw[:, :, :3])
 
-    def _load_gray(self, filename: str) -> np.ndarray | None:
+    def _load_gray(self, filename: str) -> Frame | None:
         path = self._image_root / filename
         if not path.is_file():
             return None
@@ -1226,7 +1205,7 @@ class FishingVision:
 
     def _match_bite_in_crop(
         self,
-        sub: np.ndarray,
+        sub: Frame,
         ox: int,
         oy: int,
         best: BiteHit | None,
@@ -1256,7 +1235,7 @@ class FishingVision:
                 )
         return best
 
-    def detect_bite(self, frame: np.ndarray) -> BiteHit | None:
+    def detect_bite(self, frame: Frame) -> BiteHit | None:
         """Multi-scale shape + color match for the golden hook bite icon.
 
         Pre-filters `BITE_SEARCH_ROI` at half resolution for compact warm-gold clusters
@@ -1368,12 +1347,18 @@ class FishingVision:
             best = self._match_bite_in_crop(crop[y0:y1, x0:x1], rx + x0, ry + y0, best)
         return best
 
-    def tool_tab_scores(self, frame: np.ndarray) -> tuple[float, float]:
+    def tool_tab_scores(self, frame: Frame) -> tuple[float, float]:
         if self._tool_tab is None:
             return (0.0, 0.0)
         return tool_tab_match_scores(frame, self._tool_tab)
 
-    def is_tool_visible(self, frame: np.ndarray, runtime=None, *, allow_ocr: bool = False) -> bool:
+    def is_tool_visible(
+        self,
+        frame: Frame,
+        runtime: _OcrRuntime | None = None,
+        *,
+        allow_ocr: bool = False,
+    ) -> bool:
         """Return True when the bottom-right `Tab` tool indicator is visible (idle / not fishing)."""
         if self._tool_tab is not None:
             cc_score, sq_score = self.tool_tab_scores(frame)
@@ -1388,7 +1373,7 @@ class FishingVision:
 
     def rod_action_score(
         self,
-        frame: np.ndarray,
+        frame: Frame,
         *,
         roi: tuple[int, int, int, int] = ROD_ACTION_ROI,
         min_brightness: int = 195,
@@ -1405,7 +1390,7 @@ class FishingVision:
         s = hsv[:, :, 1]
         h, w = v.shape
 
-        def _match(mask: np.ndarray) -> float:
+        def _match(mask: Frame) -> float:
             if int(np.count_nonzero(mask)) < 80:
                 return 0.0
             return max(
@@ -1438,7 +1423,7 @@ class FishingVision:
                 best = max(best, _match(th_mask))
         return best
 
-    def is_fishing_rod_equipped(self, frame: np.ndarray) -> bool:
+    def is_fishing_rod_equipped(self, frame: Frame) -> bool:
         """Return True when the bottom-right HUD shows the fishing rod as the idle active tool."""
         if self.rod_action_score(frame) >= ROD_ACTION_CC_THRESHOLD:
             return True
@@ -1449,7 +1434,7 @@ class FishingVision:
             and self.rod_action_score(frame, min_brightness=DIM_ROD_MIN_BRIGHTNESS) >= DIM_ROD_CC_THRESHOLD
         )
 
-    def is_fishing_rod_active(self, frame: np.ndarray) -> bool:
+    def is_fishing_rod_active(self, frame: Frame) -> bool:
         """Return True when the rod icon is in its shifted active slot (aiming or cast in water).
 
         Requires the `Tab` tool-wheel badge to be hidden (when template is loaded) so normal idle
@@ -1466,7 +1451,7 @@ class FishingVision:
             ) >= DIM_ROD_CC_THRESHOLD
         )
 
-    def detect_assist_bite(self, frame: np.ndarray, *, tab_visible: bool | None = None) -> BiteHit | None:
+    def detect_assist_bite(self, frame: Frame, *, tab_visible: bool | None = None) -> BiteHit | None:
         """Confirm a resident reel cue, including a dim full-screen fishing HUD."""
         if tab_visible is None:
             tab_visible = self.is_tool_visible(frame)
@@ -1487,7 +1472,7 @@ class FishingVision:
             return bite
         return None
 
-    def find_wheel_rod_slot(self, frame: np.ndarray) -> tuple[int, int] | None:
+    def find_wheel_rod_slot(self, frame: Frame) -> tuple[int, int] | None:
         """Locate the fishing rod icon inside an open Tab radial tool wheel (1280x720)."""
         templates = self._wheel_rod_templates
         if not templates:
@@ -1524,7 +1509,7 @@ class FishingVision:
         return best_center
 
     @staticmethod
-    def is_wheel_slot_highlighted(frame: np.ndarray, slot_xy: tuple[int, int]) -> bool:
+    def is_wheel_slot_highlighted(frame: Frame, slot_xy: tuple[int, int]) -> bool:
         """Return True when the Tab wheel slot at `slot_xy` has the bright golden selection fill."""
         h, w = frame.shape[:2]
         cx, cy = int(slot_xy[0]), int(slot_xy[1])
@@ -1543,8 +1528,8 @@ class FishingVision:
 
     @staticmethod
     def detect_red_line(
-        frame: np.ndarray,
-        region: tuple[int, int, int, int] | None = None,
+        frame: Frame,
+        region: tuple[int, int, int, int] = RED_LINE_ROI,
         *,
         ignore_segments: Iterable[tuple[int, int, int, int]] = (),
     ) -> tuple[int, int, int, int] | None:
@@ -1555,7 +1540,7 @@ class FishingVision:
         props that binary masks slice into thin contours) plus optional static-background
         segment exclusion learned during the guaranteed white-line hookset lift.
         """
-        rx, ry, rw, rh = region if region is not None else RED_LINE_ROI
+        rx, ry, rw, rh = region
         fh, fw = frame.shape[:2]
         rx = max(0, min(fw - 1, int(rx)))
         ry = max(0, min(fh - 1, int(ry)))
@@ -1568,22 +1553,28 @@ class FishingVision:
         # configs; under Unity URP ACES Filmic + sunset grading, bright emissive danger red shifts
         # up to H=5..8 (V~250) while non-danger orange struggle states sit at H=13..20.
         # Tier 1 (vivid red, day/sunset/night):
-        # - High hue [166, 179]: cool/water-blended red; excludes purple Bazaar tiles (H<=162)
-        #   and dull dark wet shoreline sand borders (S<=95, V<=135).
+        # - High hue [166, 179]: cool/water-blended red; excludes dull dark wet shoreline sand
+        #   borders (S<=95, V<=135).
         # - Pure red [0, 2]: matches linear/sRGB and gamma-blended red core.
         # - Warm red [3, 8]: high saturation & brightness catches sunset ACES-skewed danger red
         #   while the two-sided continuous redness-ridge check rejects sunset sand gradients.
         # Tier 2 (bright AA pure red): catches thin 1.5-2px anti-aliased red lines over sunlit teal
         # water, white caustics, and surf foam where saturation dips to 75..110 while brightness stays high.
+        # Tier 3 (cool water-blended crimson/magenta): thin danger red lines alpha-blended over
+        # cyan-blue ocean water (especially at 720p low graphics without bloom, peak crimson at
+        # 1080p high, or cyan night/aurora water) retain blue from the water while depressing green,
+        # shifting hue into [146, 165]. Requiring S>=85, V>=165, and R-G>=50 keeps muted purple
+        # Bazaar bridge edges (H~155, S~78, V~160, R-G=49) strictly excluded.
         mask_high_vivid = cv2.inRange(hsv, np.array([166, 110, 140], dtype=np.uint8), np.array([179, 255, 255], dtype=np.uint8))
         mask_pure_vivid = cv2.inRange(hsv, np.array([0, 130, 150], dtype=np.uint8), np.array([2, 255, 255], dtype=np.uint8))
         mask_warm_vivid = cv2.inRange(hsv, np.array([3, 185, 180], dtype=np.uint8), np.array([8, 255, 255], dtype=np.uint8))
         mask_high_aa = cv2.inRange(hsv, np.array([170, 75, 165], dtype=np.uint8), np.array([179, 255, 255], dtype=np.uint8))
         mask_pure_aa = cv2.inRange(hsv, np.array([0, 95, 180], dtype=np.uint8), np.array([2, 255, 255], dtype=np.uint8))
-        raw_red_mask = cv2.bitwise_or(cv2.bitwise_or(mask_high_vivid, mask_pure_vivid), mask_warm_vivid)
-        raw_red_mask = cv2.bitwise_or(raw_red_mask, cv2.bitwise_or(mask_high_aa, mask_pure_aa))
+        mask_cool_hsv = cv2.inRange(hsv, np.array([146, 85, 165], dtype=np.uint8), np.array([165, 255, 255], dtype=np.uint8))
+        raw_core_mask = cv2.bitwise_or(cv2.bitwise_or(mask_high_vivid, mask_pure_vivid), mask_warm_vivid)
+        raw_core_mask = cv2.bitwise_or(raw_core_mask, cv2.bitwise_or(mask_high_aa, mask_pure_aa))
 
-        if int(cv2.countNonZero(raw_red_mask)) < 60:
+        if int(cv2.countNonZero(cv2.bitwise_or(raw_core_mask, mask_cool_hsv))) < 60:
             return None
 
         # Continuous redness map R - max(G, B): a glowing 1D fishing line forms a sharp two-sided
@@ -1594,6 +1585,11 @@ class FishingVision:
         b_ch = roi[:, :, 0].astype(np.int16)
         g_ch = roi[:, :, 1].astype(np.int16)
         r_ch = roi[:, :, 2].astype(np.int16)
+        mask_cool_crimson = cv2.bitwise_and(mask_cool_hsv, ((r_ch - g_ch) >= 50).astype(np.uint8) * 255)
+        raw_red_mask = cv2.bitwise_or(raw_core_mask, mask_cool_crimson)
+        if int(cv2.countNonZero(raw_red_mask)) < 60:
+            return None
+
         redness = r_ch - np.maximum(g_ch, b_ch)
         redness_u8 = np.clip(redness + 128, 0, 255).astype(np.uint8)
         tophat_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
@@ -1624,9 +1620,9 @@ class FishingVision:
             ),
             reverse=True,
         )
-        ignored = tuple(ignore_segments) if ignore_segments else ()
-        ys: np.ndarray | None = None
-        xs: np.ndarray | None = None
+        ignored = tuple(ignore_segments)
+        ys: Frame | None = None
+        xs: Frame | None = None
         checked = 0
 
         for best_len, (x1, y1, x2, y2) in candidates:
@@ -1744,17 +1740,8 @@ class FishingVision:
             return global_seg
         return None
 
-    @classmethod
-    def has_red_line(
-        cls,
-        frame: np.ndarray,
-        region: tuple[int, int, int, int] | None = None,
-    ) -> bool:
-        """Boolean wrapper around `detect_red_line`."""
-        return cls.detect_red_line(frame, region=region) is not None
 
-
-def set_left_hold(adapter, held: bool, *, allow_background: bool = False) -> bool:
+def set_left_hold(adapter: ForegroundInput, held: bool, *, allow_background: bool = False) -> bool:
     """Idempotently hold or release Left Mouse without cursor warping.
 
     Uses foreground `SendInput` when the game window is focused, and seamlessly
@@ -1764,91 +1751,69 @@ def set_left_hold(adapter, held: bool, *, allow_background: bool = False) -> boo
     if not held:
         if 0 in adapter.buttons:
             adapter.release_mouse(0)
-        if hasattr(adapter, "bg_left_up"):
-            adapter.bg_left_up()
+        adapter.bg_left_up()
         return True
 
     if adapter.foreground():
-        if hasattr(adapter, "bg_left_up"):
-            adapter.bg_left_up()
+        adapter.bg_left_up()
         if 0 not in adapter.buttons:
             adapter.mouse_down(0)
         return True
 
-    if allow_background and adapter.capturable() and hasattr(adapter, "bg_left_down"):
+    if allow_background and adapter.capturable():
         if 0 in adapter.buttons:
             adapter.release_mouse(0)
         return bool(adapter.bg_left_down())
 
     if 0 in adapter.buttons:
         adapter.release_mouse(0)
-    if hasattr(adapter, "bg_left_up"):
-        adapter.bg_left_up()
+    adapter.bg_left_up()
     return False
 
 
-def is_idle_hud(vision: FishingVision, frame: np.ndarray | None) -> bool:
+def is_idle_hud(vision: FishingVision, frame: Frame) -> bool:
     """Return True when the bottom-right HUD shows the player is back in idle (not cast/reeling)."""
-    if frame is None:
-        return False
-    if getattr(vision, "tool_tab_ready", False):
-        is_vis = getattr(vision, "is_tool_visible", None)
-        if callable(is_vis) and is_vis(frame):
-            return True
-    if getattr(vision, "rod_action_ready", False):
-        is_eq = getattr(vision, "is_fishing_rod_equipped", None)
-        if callable(is_eq) and is_eq(frame):
-            return True
+    if vision.tool_tab_ready and vision.is_tool_visible(frame):
+        return True
+    if vision.rod_action_ready and vision.is_fishing_rod_equipped(frame):
+        return True
     return False
 
 
 _is_idle_hud = is_idle_hud
 
 
-def make_idle_hud_ready_fn(vision: FishingVision | None):
+def make_idle_hud_ready_fn(vision: FishingVision) -> Callable[[Frame], bool] | None:
     """Return a frame predicate checking idle gameplay HUD (`Tab`/rod icon) when templates are ready."""
-    if vision is None:
-        return None
-    if not (getattr(vision, "tool_tab_ready", False) or getattr(vision, "rod_action_ready", False)):
+    if not (vision.tool_tab_ready or vision.rod_action_ready):
         return None
     return lambda frame: is_idle_hud(vision, frame)
 
 
 def make_pre_eat_ready_fn(
-    vision: FishingVision | None,
+    vision: FishingVision,
     *,
-    dialogue_detector=None,
+    dialogue_detector: DialogueDetector | None = None,
     check_map: bool = True,
     check_call_popup: bool = True,
-):
+) -> Callable[[Frame], bool] | None:
     """构造按 `Z` 进食前的零 OCR 空闲检查器（`<0.3ms`），确认未在使用工具且无界面/弹窗遮挡。
 
-    当 `vision` 为 `None` 且未提供 `dialogue_detector`（或既无模板也关闭了所有检查项）时安全退化为 `None`。
+    当既无模板也关闭了所有检查项时安全退化为 `None`。
     """
-    has_hud_tpl = bool(
-        vision is not None
-        and (getattr(vision, "tool_tab_ready", False) or getattr(vision, "rod_action_ready", False))
-    )
-    detect_dialogue = getattr(dialogue_detector, "detect", None) if dialogue_detector is not None else None
-    has_dialogue = callable(detect_dialogue)
-    if vision is None and not has_dialogue:
-        return None
-    if not (has_hud_tpl or has_dialogue or check_map or check_call_popup):
+    has_hud_tpl = bool(vision.tool_tab_ready or vision.rod_action_ready)
+    if not (has_hud_tpl or dialogue_detector is not None or check_map or check_call_popup):
         return None
 
-    def _ready(frame: np.ndarray | None) -> bool:
-        if frame is None:
-            return False
-        if has_hud_tpl and vision is not None:
+    def _ready(frame: Frame) -> bool:
+        if has_hud_tpl:
             if not is_idle_hud(vision, frame):
                 return False
             if is_cast_line_active(vision, frame):
                 return False
             # 即使 Tab 徽章尚未完全淡出，若钓竿图标已切入激活槽位（瞄准/抛竿瞬间），同样禁止按 Z。
-            if getattr(vision, "rod_action_ready", False):
-                is_act = getattr(vision, "is_fishing_rod_active", None)
-                if callable(is_act) and is_act(frame):
-                    return False
+            if vision.rod_action_ready and vision.is_fishing_rod_active(frame):
+                return False
         if check_map and is_map_overlay_frame(frame):
             return False
         if check_call_popup and (
@@ -1856,68 +1821,61 @@ def make_pre_eat_ready_fn(
             or has_fishing_blocking_popup_cue(frame)
         ):
             return False
-        if has_dialogue and detect_dialogue(frame) is not None:
+        if dialogue_detector is not None and dialogue_detector.detect(frame) is not None:
             return False
         return True
 
     return _ready
 
 
-def is_cast_line_active(vision: FishingVision, frame: np.ndarray | None) -> bool:
+def is_cast_line_active(vision: FishingVision, frame: Frame) -> bool:
     """Return True only when the HUD confirms a fishing line is actively cast/aiming (not idle/eating)."""
-    if frame is None or is_idle_hud(vision, frame):
+    if is_idle_hud(vision, frame):
         return False
-    if getattr(vision, "rod_action_ready", False):
-        is_act = getattr(vision, "is_fishing_rod_active", None)
-        if callable(is_act):
-            return bool(is_act(frame))
-    return bool(getattr(vision, "tool_tab_ready", False))
+    if vision.rod_action_ready:
+        return vision.is_fishing_rod_active(frame)
+    return vision.tool_tab_ready
 
 
 def retract_if_line_still_active(
-    runtime,
-    adapter,
-    vision: FishingVision | None,
-    ref_frame: np.ndarray | None,
+    runtime: _RetractRuntime,
+    adapter: ForegroundInput | None,
+    vision: FishingVision,
+    ref_frame: Frame,
     *,
     settle_s: float = 0.18,
-    retract_fn=None,
-) -> np.ndarray | None:
+    retract_fn: Callable[[_RetractRuntime, ForegroundInput, FishingVision], bool] | None = None,
+) -> Frame:
     """松键后二次核验鱼线是否真正在水中；仅确认仍激活时才收竿，返回最新帧。
 
     为什么绝不只凭旧 `ref_frame` 或仅 `Tab` 隐藏直接调用 `retract_cast_and_wait`：
     瞄准阶段提示「没有力气」的截图采自松开左键之前，零体力空挥拒抛也会短暂隐藏 `Tab`；
     而 `retract_cast_and_wait` 首轮直接点左键，若误触发会对已回到空闲的角色二次空抛。
     """
-    if adapter is None or vision is None or ref_frame is None:
+    if adapter is None:
         return ref_frame
-    if not getattr(vision, "rod_action_ready", False):
+    if not vision.rod_action_ready:
         return ref_frame
-    is_act = getattr(vision, "is_fishing_rod_active", None)
-    if not callable(is_act):
-        return ref_frame
-    if is_idle_hud(vision, ref_frame) or not is_act(ref_frame):
+    if is_idle_hud(vision, ref_frame) or not vision.is_fishing_rod_active(ref_frame):
         return ref_frame
 
     if float(settle_s) > 0.0:
         runtime.sleep(float(settle_s))
-    if getattr(runtime, "stopped", False):
+    if runtime.stopped:
         return ref_frame
     live_frame = runtime.capture()
-    if live_frame is None:
-        return None
-    if not is_idle_hud(vision, live_frame) and is_act(live_frame):
+    if not is_idle_hud(vision, live_frame) and vision.is_fishing_rod_active(live_frame):
         call_retract = retract_cast_and_wait if retract_fn is None else retract_fn
         call_retract(runtime, adapter, vision)
-        if getattr(runtime, "stopped", False):
+        if runtime.stopped:
             return live_frame
         return runtime.capture()
     return live_frame
 
 
 def retract_cast_and_wait(
-    runtime,
-    adapter,
+    runtime: _RetractRuntime,
+    adapter: ForegroundInput,
     vision: FishingVision,
     *,
     timeout_s: float = 2.4,
@@ -1931,8 +1889,8 @@ def retract_cast_and_wait(
     """
     from maapetit.agent.task_control import task_time
 
-    tool_tab_ready = bool(getattr(vision, "tool_tab_ready", False))
-    hud_checkable = bool(tool_tab_ready or getattr(vision, "rod_action_ready", False))
+    tool_tab_ready = vision.tool_tab_ready
+    hud_checkable = tool_tab_ready or vision.rod_action_ready
     attempts = max(1, int(retries))
     for attempt in range(attempts):
         if runtime.stopped:
@@ -1952,18 +1910,18 @@ def retract_cast_and_wait(
             if is_idle_hud(vision, frame):
                 # The idle rod icon can reappear ~0.2-0.3s before the Tab badge finishes fading in.
                 # Give Tab a brief settle window so subsequent patrol checks never see a half-faded HUD.
-                if tool_tab_ready and callable(getattr(vision, "is_tool_visible", None)) and not vision.is_tool_visible(frame):
+                if tool_tab_ready and not vision.is_tool_visible(frame):
                     settle_until = min(deadline, task_time.monotonic() + 0.45)
                     while task_time.monotonic() < settle_until and not runtime.stopped:
                         runtime.sleep(0.10)
                         settle_frame = runtime.capture()
-                        if settle_frame is not None and vision.is_tool_visible(settle_frame):
+                        if vision.is_tool_visible(settle_frame):
                             break
                 return True
     return False
 
 
-def is_hdr_tonemap_active(controller) -> bool:
+def is_hdr_tonemap_active(controller: _InfoController | None) -> bool:
     """Return True when the client CustomController is actively applying FP16 -> SDR HDR tonemapping."""
     if controller is None:
         return False
@@ -1974,7 +1932,7 @@ def is_hdr_tonemap_active(controller) -> bool:
     return isinstance(info, dict) and info.get("hdr_tonemap") is True
 
 
-def _detect_windows_hdr_active(controller=None) -> bool:
+def _detect_windows_hdr_active(controller: _InfoController | None = None) -> bool:
     """Best-effort check for active Windows HDR display (exempt when client GPU tonemap is active)."""
     # 1. Rust 侧已将 WGC FP16 帧色调映射为 SDR 时豁免防断线心跳，恢复正常 SDR 级红线检测。
     if is_hdr_tonemap_active(controller):
@@ -1999,28 +1957,26 @@ def _detect_windows_hdr_active(controller=None) -> bool:
 
 
 def run_reel_loop(
-    adapter,
+    adapter: ForegroundInput,
     vision: FishingVision,
     *,
-    capture_frame,
-    sleep_fn,
-    is_stopped,
-    now_fn,
-    detect_dialogue=None,
-    detect_reticle=None,
+    capture_frame: Callable[[], Frame | None],
+    sleep_fn: Callable[[float], bool | None],
+    is_stopped: Callable[[], bool],
+    now_fn: Callable[[], float],
+    detect_dialogue: Callable[[Frame], DialogueHit | None] | None = None,
+    detect_reticle: Callable[[Frame], CastReticle | None] | None = None,
     reel_timeout: float = 45.0,
     allow_background: bool = True,
     initial_lift_s: float = INITIAL_LIFT_HOLD_S,
     red_tap_interval: float = RED_TAP_INTERVAL_S,
     red_tap_pulse: float = RED_TAP_PULSE_S,
-    red_hold_s: float | None = None,
-    red_release_s: float | None = None,
     red_line_bounds: tuple[int, int, int, int] = RED_LINE_ROI,
     hdr_guard: bool | None = None,
     heartbeat_hold_s: float = HDR_HEARTBEAT_HOLD_S,
     heartbeat_release_s: float = HDR_HEARTBEAT_RELEASE_S,
-    dismiss_blocking_popup=None,
-    check_network_disconnect=None,
+    dismiss_blocking_popup: Callable[[Frame], bool] | None = None,
+    check_network_disconnect: Callable[[Frame], str | None] | None = None,
 ) -> ReelResult:
     """Shared reeling state machine for all fishing modes and resident assist.
 
@@ -2029,9 +1985,9 @@ def run_reel_loop(
     - Red danger phase: continuous input snaps at 0.80s, ANY single non-input render frame resets
       the snap timer to 0.0s and unlocks state exit once duration elapses, while pulling during
       red always slows fish escape (or even reels easy fish in). Therefore:
-        1. On red entry (if held >= 80ms): immediately release for a crisp `red_release_s` (45ms,
-           spanning >=1 frame at 30 FPS and >=2 frames at 60 FPS) to flush the snap timer.
-        2. While red persists: hold up to `red_hold_s` (160ms, ~78% duty cycle) while continuing
+        1. On red entry (if held >= 80ms): immediately release for a crisp flush (45ms,
+           spanning >=1 frame at 30 FPS and >=2 frames at 60 FPS) to reset the snap timer.
+        2. While red persists: hold up to `red_tap_pulse` (160ms, ~78% duty cycle) while continuing
            to capture frames every ~50ms for instant catch/dialogue detection, then flush 45ms.
         3. On red clear: resume continuous hold immediately with zero dead-release wait.
     - HDR red-blind failsafe: enabled automatically ONLY when Windows HDR is active (or
@@ -2043,23 +1999,16 @@ def run_reel_loop(
       rod icon) or catch dialogue has returned, and immediately abort if a cast-aiming reticle
       appears during a non-red hold.
     """
-    eff_red_hold = max(0.04, float(red_hold_s if red_hold_s is not None else red_tap_pulse))
-    eff_red_release = max(
-        0.035,
-        float(
-            red_release_s
-            if red_release_s is not None
-            else max(0.035, float(red_tap_interval) - eff_red_hold)
-        ),
-    )
+    eff_red_hold = max(0.04, float(red_tap_pulse))
+    eff_red_release = max(0.035, float(red_tap_interval) - eff_red_hold)
     use_hdr_heartbeat = (
-        _detect_windows_hdr_active(getattr(adapter, "controller", None))
+        _detect_windows_hdr_active(adapter.controller)
         if hdr_guard is None
         else bool(hdr_guard)
     )
     eff_hb_hold = max(0.15, float(heartbeat_hold_s))
     eff_hb_release = max(0.035, float(heartbeat_release_s))
-    hud_checkable = bool(getattr(vision, "tool_tab_ready", False) or getattr(vision, "rod_action_ready", False))
+    hud_checkable = vision.tool_tab_ready or vision.rod_action_ready
 
     reel_start = now_fn()
     reel_deadline = reel_start + reel_timeout
@@ -2076,17 +2025,17 @@ def run_reel_loop(
     used_background = False
     hold_started_at: float | None = None
     outcome = "timeout"
-    dialogue_frame: np.ndarray | None = None
+    dialogue_frame: Frame | None = None
     # Track candidate frames showing the left-side fish-gain toast during the landing animation
     # (~1.7–2.1s *before* idle `Tab` returns, lasting ~0.85–0.95s).
-    toast_scored: deque[tuple[float, float, np.ndarray]] = deque()
-    recent_frames: deque[tuple[float, np.ndarray]] = deque()
+    toast_scored: deque[tuple[float, float, Frame]] = deque()
+    recent_frames: deque[tuple[float, Frame]] = deque()
     last_toast_scan_at = -1e9
     last_recent_save_at = -1e9
 
-    def _observe_toast(img: np.ndarray | None, ts: float) -> None:
+    def _observe_toast(img: Frame, ts: float) -> None:
         nonlocal last_toast_scan_at, last_recent_save_at
-        if img is None or (ts - reel_start) < 0.35:
+        if (ts - reel_start) < 0.35:
             return
         if (ts - last_toast_scan_at) >= 0.14:
             last_toast_scan_at = ts
@@ -2103,10 +2052,10 @@ def run_reel_loop(
                 recent_frames.popleft()
             recent_frames.append((ts, img))
 
-    def _select_toast_frames(end_ts: float) -> tuple[np.ndarray, ...]:
+    def _select_toast_frames(end_ts: float) -> tuple[Frame, ...]:
         if toast_scored:
             ranked = sorted(toast_scored, key=lambda item: item[1], reverse=True)
-            chosen: list[tuple[float, np.ndarray]] = [(ranked[0][0], ranked[0][2])]
+            chosen: list[tuple[float, Frame]] = [(ranked[0][0], ranked[0][2])]
             for ts_c, _, fr_c in ranked[1:]:
                 if abs(ts_c - chosen[0][0]) >= 0.30:
                     chosen.append((ts_c, fr_c))
@@ -2114,7 +2063,7 @@ def run_reel_loop(
             return tuple(fr for _, fr in chosen)
         if recent_frames:
             # Fallback if toast was shifted out of primary row: pick frames near -2.0s and -1.3s.
-            chosen_fb: list[np.ndarray] = []
+            chosen_fb: list[Frame] = []
             used_ts: list[float] = []
             for target_dt in (2.0, 1.3):
                 target_ts = end_ts - target_dt
@@ -2125,15 +2074,9 @@ def run_reel_loop(
             return tuple(chosen_fb)
         return ()
 
-    def _detect_red(img: np.ndarray, *, region: tuple[int, int, int, int]) -> tuple[int, int, int, int] | None:
+    def _detect_red(img: Frame, *, region: tuple[int, int, int, int]) -> tuple[int, int, int, int] | None:
         if bg_ignore_segments:
-            try:
-                seg = vision.detect_red_line(img, region=region, ignore_segments=tuple(bg_ignore_segments))
-            except TypeError:
-                seg = vision.detect_red_line(img, region=region)
-                if seg is not None and any(_segments_match_static_bg(seg, bg) for bg in bg_ignore_segments):
-                    return None
-            return seg
+            return vision.detect_red_line(img, region=region, ignore_segments=tuple(bg_ignore_segments))
         return vision.detect_red_line(img, region=region)
 
     def _can_drive() -> bool:
@@ -2142,6 +2085,44 @@ def run_reel_loop(
         if adapter.foreground():
             return True
         return bool(allow_background and adapter.capturable())
+
+    def _emit_reel_hud(
+        line_state: str,
+        detail: str,
+        *,
+        lmb_down: bool | None = None,
+        red_seg: tuple[int, int, int, int] | None = None,
+        final_outcome: str | None = None,
+        force: bool = False,
+    ) -> None:
+        if not debug_hud.is_active():
+            return
+        elapsed_now = max(0.0, now_fn() - reel_start)
+        reel_payload: dict[str, object] = {
+            "line_state": line_state,
+            "lmb_down": (hold_started_at is not None) if lmb_down is None else lmb_down,
+            "red_pauses": red_events,
+            "line_locked": line_lock.region is not None,
+            "hdr_guard": use_hdr_heartbeat,
+            "bg_ignored": len(bg_ignore_segments),
+            "tab_streak": tab_visible_streak,
+            "red_clear_streak": red_clear_streak,
+            "elapsed_s": elapsed_now,
+            "timeout_s": reel_timeout,
+            "outcome": final_outcome,
+        }
+        if red_seg is not None:
+            reel_payload["red_seg"] = list(red_seg)
+        debug_hud.update_fishing(
+            phase="reeling",
+            phase_label="收线控线中",
+            detail=detail,
+            timer_label="收线超时",
+            elapsed_s=elapsed_now,
+            timeout_s=reel_timeout,
+            reel=reel_payload,
+            force=force,
+        )
 
     def _hold(want: bool) -> bool:
         nonlocal used_background, hold_started_at
@@ -2166,12 +2147,11 @@ def run_reel_loop(
             return False
         chk = capture_frame()
         if chk is not None:
-            if check_network_disconnect is not None and isinstance(chk, np.ndarray):
+            if check_network_disconnect is not None:
                 from maapetit.agent.network_recovery import detect_center_prompt_modal
 
                 if detect_center_prompt_modal(chk):
-                    net_state = check_network_disconnect(chk)
-                    net_status = getattr(net_state, "status", net_state)
+                    net_status = check_network_disconnect(chk)
                     if net_status == "recovered":
                         outcome = "network_recovered"
                         return False
@@ -2232,13 +2212,10 @@ def run_reel_loop(
                 last_net_check_at = now
                 from maapetit.agent.network_recovery import detect_center_prompt_modal
 
-                center_modal_hint = bool(
-                    isinstance(frame, np.ndarray) and detect_center_prompt_modal(frame)
-                )
-                if center_modal_hint or not isinstance(frame, np.ndarray):
+                center_modal_hint = detect_center_prompt_modal(frame)
+                if center_modal_hint:
                     _hold(False)
-                    net_state = check_network_disconnect(frame)
-                    net_status = getattr(net_state, "status", net_state)
+                    net_status = check_network_disconnect(frame)
                     if net_status == "recovered":
                         outcome = "network_recovered"
                         break
@@ -2254,14 +2231,13 @@ def run_reel_loop(
                 if _is_idle_hud(vision, frame):
                     # Guard against a freshly opened network disconnect modal whose blurred
                     # background Tab icon still satisfies `_is_idle_hud` between 1.0s throttles.
-                    if check_network_disconnect is not None and isinstance(frame, np.ndarray):
+                    if check_network_disconnect is not None:
                         from maapetit.agent.network_recovery import detect_center_prompt_modal
 
                         if detect_center_prompt_modal(frame):
                             _hold(False)
                             last_net_check_at = now
-                            net_state = check_network_disconnect(frame)
-                            net_status = getattr(net_state, "status", net_state)
+                            net_status = check_network_disconnect(frame)
                             if net_status == "recovered":
                                 outcome = "network_recovered"
                                 break
@@ -2322,6 +2298,11 @@ def run_reel_loop(
                 if not _hold(True):
                     outcome = "focus_lost"
                     break
+                _emit_reel_hud(
+                    "initial_lift",
+                    f"初提竿保护 ({elapsed:.1f}/{initial_lift_s:.1f}s) · 屏蔽背景红段 {len(bg_ignore_segments)}",
+                    lmb_down=True,
+                )
                 if sleep_fn(0.05) is False:
                     outcome = "stopped"
                     break
@@ -2330,6 +2311,7 @@ def run_reel_loop(
             # If idle HUD was just spotted on this frame, never release & re-press LMB (which would
             # start a brand-new aim/cast from idle); hold steady one more frame to confirm exit.
             if tab_visible_streak > 0:
+                _emit_reel_hud("tab_confirm", f"检测到空闲界面 · 复核收竿 ({tab_visible_streak}/2)")
                 if sleep_fn(0.05) is False:
                     outcome = "stopped"
                     break
@@ -2356,6 +2338,13 @@ def run_reel_loop(
                         red_events += 1
                     last_red_seen_at = now
                     if held_s >= _RED_ENTRY_MIN_HOLD_S:
+                        _emit_reel_hud(
+                            "red_danger",
+                            f"检测到红线 · 立即松手泄压 #{red_events}",
+                            lmb_down=False,
+                            red_seg=red_seg,
+                            force=True,
+                        )
                         if not _flush_and_rehold(eff_red_release):
                             break
                         if sleep_fn(min(0.05, eff_red_hold)) is False:
@@ -2366,6 +2355,13 @@ def run_reel_loop(
                     last_red_seen_at = now
 
                 if held_s >= eff_red_hold:
+                    _emit_reel_hud(
+                        "red_danger",
+                        f"红线持续 · 脉冲松手泄压 #{red_events}",
+                        lmb_down=False,
+                        red_seg=red_seg,
+                        force=True,
+                    )
                     if not _flush_and_rehold(eff_red_release):
                         break
                     if sleep_fn(min(0.05, eff_red_hold)) is False:
@@ -2375,6 +2371,12 @@ def run_reel_loop(
                     if not _hold(True):
                         outcome = "focus_lost"
                         break
+                    _emit_reel_hud(
+                        "red_danger",
+                        f"红线脉冲拉线 #{red_events} ({held_s * 1000:.0f}/{eff_red_hold * 1000:.0f}ms)",
+                        lmb_down=True,
+                        red_seg=red_seg,
+                    )
                     wait_s = min(0.05, max(0.015, eff_red_hold - held_s))
                     if sleep_fn(wait_s) is False:
                         outcome = "stopped"
@@ -2397,6 +2399,12 @@ def run_reel_loop(
                             _hold(False)
                             outcome = "caught"
                             break
+                        _emit_reel_hud(
+                            "hdr_heartbeat",
+                            f"HDR 防断线心跳微松手 ({eff_hb_release * 1000:.0f}ms)",
+                            lmb_down=False,
+                            force=True,
+                        )
                         if not _flush_and_rehold(eff_hb_release):
                             break
                         if sleep_fn(0.05) is False:
@@ -2406,6 +2414,11 @@ def run_reel_loop(
                     if not _hold(True):
                         outcome = "focus_lost"
                         break
+                    _emit_reel_hud(
+                        "red_clearing" if red_active else "safe_pull",
+                        "红线消退确认中 · 持续拉线" if red_active else "白/黄线安全拉线中 (HDR保护)",
+                        lmb_down=True,
+                    )
                     iter_s = max(0.0, now_fn() - loop_start)
                     wait_s = min(0.055, max(0.015, eff_hb_hold - held_s))
                     adaptive_wait_s = max(0.005, wait_s - iter_s)
@@ -2416,6 +2429,11 @@ def run_reel_loop(
                     if not _hold(True):
                         outcome = "focus_lost"
                         break
+                    _emit_reel_hud(
+                        "red_clearing" if red_active else "safe_pull",
+                        "红线消退确认中 · 持续拉线" if red_active else "白/黄线安全持续拉线中",
+                        lmb_down=True,
+                    )
                     iter_s = max(0.0, now_fn() - loop_start)
                     adaptive_wait_s = max(0.005, 0.055 - iter_s)
                     if sleep_fn(adaptive_wait_s) is False:
@@ -2423,6 +2441,13 @@ def run_reel_loop(
                         break
     finally:
         set_left_hold(adapter, False, allow_background=allow_background)
+        _emit_reel_hud(
+            "done",
+            f"收线结束: {outcome}（红线控线 {red_events} 次）",
+            lmb_down=False,
+            final_outcome=outcome,
+            force=True,
+        )
 
     return ReelResult(
         outcome=outcome,
@@ -2434,26 +2459,14 @@ def run_reel_loop(
     )
 
 
-def is_line_snap_after_reel(runtime, *, toast_detected: bool) -> bool:
-    """Check center toast for line-snap/escape prompts when no real fish toast was seen."""
-    if toast_detected or not callable(getattr(runtime, "find_text", None)):
-        return False
-    snap_frame = runtime.capture()
-    return runtime.find_text(LINE_SNAP_KEYWORDS, roi=CENTER_TOAST_ROI, frame=snap_frame, ignore_case=True) is not None
-
-
-def _resolve_tool_ring_vk(runtime) -> int:
+def _resolve_tool_ring_vk(runtime: Runtime) -> int:
     """Resolve the configured tool-wheel virtual key code, defaulting to Tab."""
-    game_keys = getattr(runtime, "game_keys", None)
-    if game_keys is not None:
-        try:
-            binding = game_keys.get("tool_ring")
-            if getattr(binding, "kind", None) == "key":
-                code = int(binding.code)
-                if 0 < code < 256:
-                    return code
-        except (AttributeError, KeyError, TypeError, ValueError):
-            pass
+    try:
+        binding = runtime.game_keys.get("tool_ring")
+    except ValueError:
+        return VK_TAB
+    if binding.kind == "key" and 0 < binding.code < 256:
+        return binding.code
     return VK_TAB
 
 
@@ -2461,9 +2474,9 @@ def _resolve_tool_ring_vk(runtime) -> int:
 INCOMING_CALL_CAPSULE_ROI: tuple[int, int, int, int] = (884, 120, 353, 82)
 
 
-def detect_incoming_call_popup(bgr: np.ndarray | None) -> tuple[int, int] | None:
+def detect_incoming_call_popup(bgr: Frame) -> tuple[int, int] | None:
     """Detect the top-right incoming friend-call popup and return its 1280x720 red hang-up center."""
-    if bgr is None or getattr(bgr, "ndim", 0) != 3 or bgr.size == 0 or bgr.shape[2] < 3:
+    if bgr.ndim != 3 or bgr.size == 0 or bgr.shape[2] < 3:
         return None
     fh, fw = bgr.shape[:2]
     if fh < 120 or fw < 160:
@@ -2510,9 +2523,9 @@ def detect_incoming_call_popup(bgr: np.ndarray | None) -> tuple[int, int] | None
     return (int(round(rcx)), int(round(rcy)))
 
 
-def locate_friend_summary_close_button(bgr: np.ndarray | None) -> tuple[int, int] | None:
+def locate_friend_summary_close_button(bgr: Frame) -> tuple[int, int] | None:
     """Locate the top-right dark-disc white `X` close button of the friend summary modal in 1280x720."""
-    if bgr is None or getattr(bgr, "ndim", 0) != 3 or bgr.size == 0 or bgr.shape[2] < 3:
+    if bgr.ndim != 3 or bgr.size == 0 or bgr.shape[2] < 3:
         return None
     fh, fw = bgr.shape[:2]
     if fh < 120 or fw < 160:
@@ -2566,15 +2579,15 @@ def locate_friend_summary_close_button(bgr: np.ndarray | None) -> tuple[int, int
     return (best[1], best[2]) if best is not None else None
 
 
-def detect_friend_summary_popup(bgr: np.ndarray | None) -> tuple[int, int] | None:
+def detect_friend_summary_popup(bgr: Frame) -> tuple[int, int] | None:
     """Fast (<0.15ms, zero-OCR) visual detector for the 「好友互动总结」 modal; returns 1280x720 close-button XY."""
-    if bgr is None or getattr(bgr, "ndim", 0) != 3 or bgr.size == 0 or bgr.shape[2] < 3:
+    if bgr.ndim != 3 or bgr.size == 0 or bgr.shape[2] < 3:
         return None
     fh, fw = bgr.shape[:2]
     if fh < 120 or fw < 160:
         return None
 
-    def _crop_norm(rx: int, ry: int, rw: int, rh: int, *, step: int = 4) -> np.ndarray:
+    def _crop_norm(rx: int, ry: int, rw: int, rh: int, *, step: int = 4) -> Frame:
         if fh == 720 and fw == 1280:
             return bgr[ry : ry + rh : step, rx : rx + rw : step]
         sx = fw / 1280.0
@@ -2624,9 +2637,9 @@ def detect_friend_summary_popup(bgr: np.ndarray | None) -> tuple[int, int] | Non
     return locate_friend_summary_close_button(bgr)
 
 
-def is_map_overlay_frame(bgr: np.ndarray) -> bool:
+def is_map_overlay_frame(bgr: Frame) -> bool:
     """Detect whether `bgr` is the full-screen `M` world map overlay via its dark grey bottom bar."""
-    if bgr is None or getattr(bgr, "ndim", 0) != 3 or bgr.size == 0:
+    if bgr.ndim != 3 or bgr.size == 0:
         return False
     fh, fw = bgr.shape[:2]
     y0, y1 = int(fh * 0.91), max(int(fh * 0.91) + 1, int(fh * 0.98))
@@ -2656,11 +2669,10 @@ def is_map_overlay_frame(bgr: np.ndarray) -> bool:
     return float(np.mean(lap_b[near_ui] <= 2.5)) >= 0.85
 
 
-def _is_map_blocking(runtime, frame) -> bool:
+def _is_map_blocking(runtime: Runtime, frame: Frame) -> bool:
     """Return True when `frame` is the full-screen `M` world map overlay."""
     if (
-        not isinstance(frame, np.ndarray)
-        or frame.ndim != 3
+        frame.ndim != 3
         or frame.shape[0] < 360
         or frame.shape[1] < 640
         or int(frame.max()) <= 0
@@ -2668,21 +2680,19 @@ def _is_map_blocking(runtime, frame) -> bool:
         return False
     if not is_map_overlay_frame(frame):
         return False
-    if callable(getattr(runtime, "find_text", None)):
-        from maapetit.agent.navigation.beacon_nav import _is_map_open
+    from maapetit.agent.navigation.beacon_nav import _is_map_open
 
-        return bool(_is_map_open(runtime, frame))
-    return True
+    return bool(_is_map_open(runtime, frame))
 
 
 def _normalize_guide_button_line(text: str) -> str:
     """Strip OCR punctuation/space noise so an acknowledgement pill reads as one comparable token."""
-    return re.sub(r"[\s·・.,，。！!？?「」『』【】()（）\-—_~]", "", str(text)).casefold()
+    return re.sub(r"[\s·・.,，。！!？?「」『』【】()（）\-—_~]", "", text).casefold()
 
 
 def _matches_guide_confirm_lines(texts: Iterable[str]) -> bool:
     """Return True when a whole OCR line is a safe read-only acknowledgement pill label."""
-    lines = [t.strip() for t in texts if isinstance(t, str) and t.strip()]
+    lines = [t.strip() for t in texts if t.strip()]
     if not lines:
         return False
     joined = "".join(lines)
@@ -2693,7 +2703,7 @@ def _matches_guide_confirm_lines(texts: Iterable[str]) -> bool:
 
 def _matches_blocking_overlay_texts(texts: Iterable[str]) -> str | None:
     """Return overlay kind ('monthly_card' | 'reward_overlay' | 'friend_summary' | 'phone_menu' | 'quick_food_panel' | 'guide_confirm') if OCR matches a safe AFK blocking popup."""
-    lines = [t.strip() for t in texts if isinstance(t, str) and t.strip()]
+    lines = [t.strip() for t in texts if t.strip()]
     if not lines:
         return None
     joined = "".join(lines)
@@ -2732,16 +2742,15 @@ def _matches_blocking_overlay_texts(texts: Iterable[str]) -> str | None:
     return None
 
 
-def _has_friendship_completion_cue(frame: np.ndarray | None) -> bool:
+def _has_friendship_completion_cue(frame: Frame) -> bool:
     """Find the paired golden-yellow stars on the dimmed friendship completion overlay."""
-    if (frame is None or getattr(frame, "ndim", 0) != 3
-            or frame.shape[:2] != (720, 1280) or frame.shape[2] < 3):
+    if frame.ndim != 3 or frame.shape[:2] != (720, 1280) or frame.shape[2] < 3:
         return False
     x, y, w, h = FRIENDSHIP_STARS_ROI
     hsv = cv2.cvtColor(frame[y:y + h, x:x + w], cv2.COLOR_BGR2HSV)
     # Keep hue strictly inside golden yellow (<= 34) so sunlit yellow-green grass slopes
     # (H≈36..44) never match, and require a dimmed modal surround behind the stars.
-    yellow = cv2.inRange(hsv, (16, 140, 180), (34, 255, 255))
+    yellow = cv2.inRange(hsv, np.array((16, 140, 180), dtype=np.uint8), np.array((34, 255, 255), dtype=np.uint8))
     if cv2.countNonZero(yellow) < 1800:
         return False
     bg_mask = yellow == 0
@@ -2754,25 +2763,25 @@ def _has_friendship_completion_cue(frame: np.ndarray | None) -> bool:
     )
 
 
-def has_fishing_social_popup(frame: np.ndarray | None) -> bool:
+def has_fishing_social_popup(frame: Frame) -> bool:
     """Gate OCR for the two social popups that can cover the fishing HUD."""
     return detect_friend_summary_popup(frame) is not None or _has_friendship_completion_cue(frame)
 
 
-def detect_guide_confirm_popup(bgr: np.ndarray | None) -> tuple[int, int] | None:
+def detect_guide_confirm_popup(bgr: Frame) -> tuple[int, int] | None:
     """Fast (<0.3ms, zero-OCR) detector for a centered feature-guide dialog; returns its 1280x720 pill XY.
 
     Only reports the bright cream acknowledgement pill sitting on a dimmed modal backdrop, so open
     scenery, reeling water and ordinary HUD toasts never trigger the OCR pass. Callers must still
     confirm the pill text through OCR before clicking anything.
     """
-    if bgr is None or not isinstance(bgr, np.ndarray) or bgr.ndim != 3 or bgr.size == 0 or bgr.shape[2] < 3:
+    if bgr.ndim != 3 or bgr.size == 0 or bgr.shape[2] < 3:
         return None
     fh, fw = bgr.shape[:2]
     if fh < 120 or fw < 160:
         return None
 
-    def _crop_norm(rx: int, ry: int, rw: int, rh: int) -> np.ndarray:
+    def _crop_norm(rx: int, ry: int, rw: int, rh: int) -> Frame:
         if fh == 720 and fw == 1280:
             return bgr[ry : ry + rh, rx : rx + rw]
         sx = fw / 1280.0
@@ -2837,12 +2846,12 @@ def detect_guide_confirm_popup(bgr: np.ndarray | None) -> tuple[int, int] | None
     return (best[1], best[2]) if best is not None else None
 
 
-def has_fishing_guide_popup(frame: np.ndarray | None) -> bool:
+def has_fishing_guide_popup(frame: Frame) -> bool:
     """Gate OCR for the centered feature-guide dialogs that can cover the fishing HUD."""
     return detect_guide_confirm_popup(frame) is not None
 
 
-def has_fishing_blocking_popup_cue(frame: np.ndarray | None) -> bool:
+def has_fishing_blocking_popup_cue(frame: Frame) -> bool:
     """Zero-OCR gate for every popup kind that can cover the fishing HUD.
 
     Used by the cast / bite-wait / reel loops to decide when the OCR-backed
@@ -2851,7 +2860,7 @@ def has_fishing_blocking_popup_cue(frame: np.ndarray | None) -> bool:
     return has_fishing_social_popup(frame) or has_fishing_guide_popup(frame)
 
 
-def _matches_friendship_completion(runtime, frame: np.ndarray) -> bool:
+def _matches_friendship_completion(runtime: Runtime, frame: Frame) -> bool:
     def letters(roi: tuple[int, int, int, int]) -> str:
         hits = runtime.ocr(roi=roi, frame=frame)
         return re.sub(r"[^a-z]", "", "".join(hit.text for hit in hits).casefold())
@@ -2863,46 +2872,32 @@ def _matches_friendship_completion(runtime, frame: np.ndarray) -> bool:
     return any(phrase in footer for phrase in ("clickanywheretoclose", "tapanywheretoclose"))
 
 
-def _dismiss_friendship_completion(runtime, *, max_attempts: int) -> tuple[bool, np.ndarray | None]:
+def _dismiss_friendship_completion(runtime: Runtime, frame: Frame, *, max_attempts: int) -> tuple[bool, Frame]:
     """Click the confirmation's empty lower band and verify that its text has cleared."""
-    latest = None
+    latest = frame
     for attempt in range(max(1, max_attempts)):
-        if getattr(runtime, "stopped", False):
+        if runtime.stopped:
             break
         runtime.click(*BLOCKING_DISMISS_POINT, hold_alt=attempt > 0, post_delay=0.75)
         latest = runtime.capture()
-        if latest is None:
-            break
         if not _matches_friendship_completion(runtime, latest):
             runtime.log("已关闭「成为好友」遮罩，继续自动钓鱼。", detail=True)
             return True, latest
     return False, latest
 
 
-def _click_blocking_point(runtime, xy: tuple[int, int], *, post_delay: float = 0.75, hold_alt: bool = False) -> None:
-    """Click a safe overlay dismiss coordinate, gracefully falling back if test stubs omit `hold_alt`."""
-    if hold_alt:
-        try:
-            runtime.click(xy[0], xy[1], post_delay=post_delay, hold_alt=True)
-            return
-        except TypeError:
-            pass
-    runtime.click(xy[0], xy[1], post_delay=post_delay)
-
-
-def _find_safe_prompt_click_xy(hits: Sequence[object]) -> tuple[int, int] | None:
+def _find_safe_prompt_click_xy(hits: Sequence[OCRHitLike]) -> tuple[int, int] | None:
     """Return the center of a safe claim/continue prompt hit inside `BLOCKING_PROMPT_ROI`, if any."""
     px0, py0, pw, ph = BLOCKING_PROMPT_ROI
     for hit in hits:
-        text = str(getattr(hit, "text", "") or "").strip()
-        box = getattr(hit, "box", None)
-        if not text or not box or len(box) != 4:
+        text = hit.text.strip()
+        if not text:
             continue
         if any(bad in text for bad in BLOCKING_OVERLAY_FORBID_KEYWORDS):
             continue
         if not any(kw in text for kw in BLOCKING_OVERLAY_PROMPT_KEYWORDS):
             continue
-        bx, by, bw, bh = (int(v) for v in box)
+        bx, by, bw, bh = hit.box
         if bw <= 0 or bh <= 0:
             continue
         cx, cy = bx + bw // 2, by + bh // 2
@@ -2911,17 +2906,16 @@ def _find_safe_prompt_click_xy(hits: Sequence[object]) -> tuple[int, int] | None
     return None
 
 
-def _find_guide_confirm_click_xy(hits: Sequence[object]) -> tuple[int, int] | None:
+def _find_guide_confirm_click_xy(hits: Sequence[OCRHitLike]) -> tuple[int, int] | None:
     """Return the center of an acknowledgement pill OCR hit inside `BLOCKING_PROMPT_ROI`, if any."""
     px0, py0, pw, ph = BLOCKING_PROMPT_ROI
     for hit in hits:
-        text = str(getattr(hit, "text", "") or "").strip()
-        box = getattr(hit, "box", None)
-        if not text or not box or len(box) != 4:
+        text = hit.text.strip()
+        if not text:
             continue
         if _normalize_guide_button_line(text) not in GUIDE_CONFIRM_BUTTON_KEYWORDS:
             continue
-        bx, by, bw, bh = (int(v) for v in box)
+        bx, by, bw, bh = hit.box
         if bw <= 0 or bh <= 0:
             continue
         cx, cy = bx + bw // 2, by + bh // 2
@@ -2930,21 +2924,22 @@ def _find_guide_confirm_click_xy(hits: Sequence[object]) -> tuple[int, int] | No
     return None
 
 
-def _default_friend_summary_close_xy(runtime) -> tuple[int, int]:
+def _default_friend_summary_close_xy(runtime: Runtime) -> tuple[int, int]:
     """Compute fallback 1280x720 close-button coordinates scaled for 16:9 / 16:10 viewports."""
-    raw_scale = getattr(runtime, "capture_vertical_scale", 1.0)
-    scale = float(raw_scale) if isinstance(raw_scale, (int, float)) and raw_scale > 0 else 1.0
+    raw_scale = runtime.capture_vertical_scale
+    scale = float(raw_scale) if raw_scale > 0 else 1.0
     v = max(0.5, min(1.5, scale))
     cx, cy = FRIEND_SUMMARY_CLOSE_POINT
     return (cx, int(round(360 + (cy - 360) * v)))
 
 
 def dismiss_fishing_blocking_popup(
-    runtime,
-    frame: np.ndarray | None = None,
+    runtime: Runtime,
+    frame: Frame | None = None,
     *,
     max_steps: int = 6,
-) -> tuple[bool, np.ndarray | None]:
+    defer_monthly_card_with_skip: bool = False,
+) -> tuple[bool, Frame]:
     """Safely claim/dismiss daily-reset monthly card, item-reward, friend-summary, overeat, phone-menu, quick-food, or feature-guide popups.
 
     Intended to be called only when the normal fishing HUD is missing/blocked or when a fast visual
@@ -2953,8 +2948,6 @@ def dismiss_fishing_blocking_popup(
     from maapetit.agent.food_vision import VK_ESCAPE, dismiss_overeat_confirm
 
     curr = runtime.capture() if frame is None else frame
-    if curr is None or not callable(getattr(runtime, "ocr", None)):
-        return (False, curr)
 
     dismissed_any = False
     friend_summary_attempts = 0
@@ -2964,14 +2957,14 @@ def dismiss_fishing_blocking_popup(
     same_overlay_attempts = 0
     steps = max(1, int(max_steps))
     for step in range(steps):
-        if getattr(runtime, "stopped", False) or curr is None:
+        if runtime.stopped:
             break
         if _is_map_blocking(runtime, curr):
             runtime.log("检测到当前处于 M 大地图界面，跳过弹窗点击避免误点地图。", detail=True)
             break
 
         if _has_friendship_completion_cue(curr) and _matches_friendship_completion(runtime, curr):
-            closed, curr = _dismiss_friendship_completion(runtime, max_attempts=min(steps - step, 2))
+            closed, curr = _dismiss_friendship_completion(runtime, curr, max_attempts=min(steps - step, 2))
             if not closed:
                 break
             dismissed_any = True
@@ -2979,13 +2972,13 @@ def dismiss_fishing_blocking_popup(
             same_overlay_attempts = 0
             continue
 
-        visual_close_xy = detect_friend_summary_popup(curr) if isinstance(curr, np.ndarray) else None
+        visual_close_xy = detect_friend_summary_popup(curr)
         kind: str | None = None
         prompt_click_xy: tuple[int, int] | None = None
         guide_click_xy: tuple[int, int] | None = None
         if visual_close_xy is not None:
             title_hits = runtime.ocr(roi=FRIEND_SUMMARY_TITLE_ROI, frame=curr)
-            title_texts = [getattr(h, "text", "") for h in title_hits]
+            title_texts = [h.text for h in title_hits]
             kind = _matches_blocking_overlay_texts(title_texts)
         if kind is None:
             if dismiss_overeat_confirm(runtime, curr):
@@ -2995,28 +2988,24 @@ def dismiss_fishing_blocking_popup(
                 curr = runtime.capture()
                 continue
             prompt_hits = runtime.ocr(roi=BLOCKING_PROMPT_ROI, frame=curr)
-            prompt_texts = [getattr(h, "text", "") for h in prompt_hits]
+            prompt_texts = [h.text for h in prompt_hits]
             modal_hits = runtime.ocr(roi=BLOCKING_MODAL_ROI, frame=curr)
-            modal_texts = [getattr(h, "text", "") for h in modal_hits]
+            modal_texts = [h.text for h in modal_hits]
             kind = _matches_blocking_overlay_texts((*prompt_texts, *modal_texts))
             prompt_click_xy = _find_safe_prompt_click_xy(prompt_hits)
             if kind == "guide_confirm":
                 guide_click_xy = _find_guide_confirm_click_xy((*prompt_hits, *modal_hits))
             if kind == "phone_menu":
                 left_joined = "".join(
-                    getattr(h, "text", "")
+                    h.text
                     for h in modal_hits
-                    if getattr(h, "box", None) is None or h.box[0] < 560
+                    if h.box[0] < 560
                 )
                 if sum(1 for kw in PHONE_MENU_APP_KEYWORDS if kw in left_joined) < 2:
                     kind = None
         if kind is None:
             # A pill was seen but no safe acknowledgement label was read: never click blindly.
-            if (
-                not guide_hint_logged
-                and isinstance(curr, np.ndarray)
-                and detect_guide_confirm_popup(curr) is not None
-            ):
+            if not guide_hint_logged and detect_guide_confirm_popup(curr) is not None:
                 guide_hint_logged = True
                 runtime.log("检测到疑似功能引导弹窗，但未识别到安全的确认按钮文字，暂不点击。", detail=True)
             break
@@ -3028,24 +3017,14 @@ def dismiss_fishing_blocking_popup(
             if guide_attempts == 0:
                 runtime.click(target_xy[0], target_xy[1], post_delay=0.60)
             elif guide_attempts == 1:
-                try:
-                    runtime.click(target_xy[0], target_xy[1], post_delay=0.60, hold_alt=True)
-                except TypeError:
-                    runtime.click(target_xy[0], target_xy[1], post_delay=0.60)
+                runtime.click(target_xy[0], target_xy[1], post_delay=0.60, hold_alt=True)
             else:
-                press_fn = getattr(runtime, "press_key", None)
-                if callable(press_fn):
-                    press_fn(VK_ESCAPE, post_delay=0.60)
-                else:
-                    runtime.click(target_xy[0], target_xy[1], post_delay=0.60)
+                runtime.press_key(VK_ESCAPE, post_delay=0.60)
             guide_attempts += 1
-            after_guide = runtime.capture()
-            if after_guide is None:
-                break
-            curr = after_guide
+            curr = runtime.capture()
             # Only report a dismissal once the dialog is really gone, so callers keep retrying otherwise.
             if _matches_guide_confirm_lines(
-                [getattr(h, "text", "") for h in runtime.ocr(roi=BLOCKING_PROMPT_ROI, frame=curr)]
+                [h.text for h in runtime.ocr(roi=BLOCKING_PROMPT_ROI, frame=curr)]
             ):
                 continue
             dismissed_any = True
@@ -3055,16 +3034,7 @@ def dismiss_fishing_blocking_popup(
         if kind in ("phone_menu", "quick_food_panel"):
             prev_overlay_kind = None
             same_overlay_attempts = 0
-            press_fn = getattr(runtime, "press_key", None)
-            if callable(press_fn):
-                press_fn(VK_ESCAPE, post_delay=0.60)
-            else:
-                ctrl = getattr(runtime, "controller", None)
-                if ctrl is not None and callable(getattr(ctrl, "post_click_key", None)):
-                    ctrl.post_click_key(VK_ESCAPE).wait()
-                    runtime.sleep(0.60)
-                else:
-                    break
+            runtime.press_key(VK_ESCAPE, post_delay=0.60)
             dismissed_any = True
             label = "手机菜单" if kind == "phone_menu" else "快捷食物/背包栏"
             runtime.log(f"检测到{label}处于打开状态，已自动按 Esc 关闭并继续挂机。", detail=True)
@@ -3075,32 +3045,28 @@ def dismiss_fishing_blocking_popup(
             prev_overlay_kind = None
             same_overlay_attempts = 0
             close_xy = visual_close_xy
-            if close_xy is None and isinstance(curr, np.ndarray):
+            if close_xy is None:
                 close_xy = locate_friend_summary_close_button(curr)
             if close_xy is None:
                 close_xy = _default_friend_summary_close_xy(runtime)
             if friend_summary_attempts == 0:
                 runtime.click(close_xy[0], close_xy[1], post_delay=0.55)
             elif friend_summary_attempts == 1:
-                try:
-                    runtime.click(close_xy[0], close_xy[1], post_delay=0.55, hold_alt=True)
-                except TypeError:
-                    press_fn = getattr(runtime, "press_key", None)
-                    if callable(press_fn):
-                        press_fn(VK_ESCAPE, post_delay=0.55)
-                    else:
-                        runtime.click(close_xy[0], close_xy[1], post_delay=0.55)
+                runtime.click(close_xy[0], close_xy[1], post_delay=0.55, hold_alt=True)
             else:
-                press_fn = getattr(runtime, "press_key", None)
-                if callable(press_fn):
-                    press_fn(VK_ESCAPE, post_delay=0.55)
-                else:
-                    runtime.click(close_xy[0], close_xy[1], post_delay=0.55)
+                runtime.press_key(VK_ESCAPE, post_delay=0.55)
             friend_summary_attempts += 1
             dismissed_any = True
             runtime.log("检测到「好友互动总结」弹窗遮挡画面，已自动关闭并继续挂机。")
             curr = runtime.capture()
             continue
+
+        if kind == "monthly_card" and defer_monthly_card_with_skip:
+            # A full-screen guide can intercept the monthly card's usual click.
+            # Give that stack to the bounded recovery loop instead of clicking through it.
+            hits = runtime.ocr(roi=FULL_ROI, frame=curr)
+            if any(normalize_english_ocr_text(hit.text) in _OVERLAY_SKIP_BUTTONS for hit in hits):
+                return (False, curr)
 
         if kind == prev_overlay_kind:
             same_overlay_attempts += 1
@@ -3109,14 +3075,14 @@ def dismiss_fishing_blocking_popup(
             same_overlay_attempts = 0
 
         if same_overlay_attempts == 0:
-            _click_blocking_point(runtime, BLOCKING_DISMISS_POINT, post_delay=0.75, hold_alt=False)
+            runtime.click(*BLOCKING_DISMISS_POINT, post_delay=0.75, hold_alt=False)
         elif same_overlay_attempts == 1:
             # First click didn't dismiss (e.g. locked cursor or non-clickable margin): unlock with Alt and click prompt/lower-center.
             target_xy = prompt_click_xy if prompt_click_xy is not None else BLOCKING_DISMISS_ALT_POINTS[0]
-            _click_blocking_point(runtime, target_xy, post_delay=0.75, hold_alt=True)
+            runtime.click(target_xy[0], target_xy[1], post_delay=0.75, hold_alt=True)
         else:
             alt_idx = min(same_overlay_attempts - 1, len(BLOCKING_DISMISS_ALT_POINTS) - 1)
-            _click_blocking_point(runtime, BLOCKING_DISMISS_ALT_POINTS[alt_idx], post_delay=0.75, hold_alt=True)
+            runtime.click(*BLOCKING_DISMISS_ALT_POINTS[alt_idx], post_delay=0.75, hold_alt=True)
 
         dismissed_any = True
         label = "种星月卡每日福利弹窗" if kind == "monthly_card" else "获得物品/提示弹窗"
@@ -3125,12 +3091,92 @@ def dismiss_fishing_blocking_popup(
     return (dismissed_any, curr)
 
 
+_OVERLAY_SKIP_BUTTONS = frozenset(("跳过", "skip"))
+# For click-to-dismiss overlays, use the OCR prompt itself as the click target rather
+# than guessing an unrelated blank coordinate.
+_UNKNOWN_OVERLAY_DISMISS_PROMPTS = frozenset(("点击空白处关闭",))
+_UNKNOWN_OVERLAY_ACTIONS = _OVERLAY_SKIP_BUTTONS | _UNKNOWN_OVERLAY_DISMISS_PROMPTS | {
+    "继续", "下一个", "下一步", "continue", "next",
+}
+_UNKNOWN_OVERLAY_FORBIDDEN = GUIDE_CONFIRM_FORBID_KEYWORDS + (
+    "付款", "付费", "抽卡", "抽奖", "兑换", "使用道具", "丢弃", "出售", "注销", "登出",
+)
+_UNKNOWN_OVERLAY_ENGLISH_FORBIDDEN_RE = re.compile(
+    r"\b(?:cancel|discard|delete|sell|redeem|consume|destroy|spend|gacha)\b"
+)
+
+
+def _unknown_overlay_unsafe(labels: Sequence[str]) -> bool:
+    joined = " ".join(labels)
+    return bool(
+        any(word in joined for word in _UNKNOWN_OVERLAY_FORBIDDEN)
+        or _ENGLISH_OVERLAY_FORBID_RE.search(joined)
+        or _UNKNOWN_OVERLAY_ENGLISH_FORBIDDEN_RE.search(joined)
+    )
+
+
+def _unknown_overlay_button_xy(
+    hits: Sequence[OCRHit], labels: Sequence[str], allowed: frozenset[str],
+) -> tuple[int, int] | None:
+    """Choose a single bounded button or dismiss prompt, never a substring in surrounding text."""
+    candidates: set[tuple[int, int]] = set()
+    for hit, label in zip(hits, labels):
+        if label not in allowed or hit.score < 0.70:
+            continue
+        x, y, w, h = hit.box
+        if 0 <= x < x + w <= 1280 and 380 <= y < y + h <= 720 and w <= 240 and h <= 80:
+            candidates.add((x + w // 2, y + h // 2))
+    return next(iter(candidates)) if len(candidates) == 1 else None
+
+
+def recover_unknown_fishing_overlay(
+    runtime: Runtime,
+    frame: Frame,
+    *,
+    is_blocked: Callable[[Frame], bool],
+) -> bool:
+    """Recheck the HUD after at most five OCR rounds; never click without a safe label."""
+    skipped_stacked_guide = False
+    for _ in range(5):
+        if runtime.stopped:
+            return False
+        if not is_blocked(frame):
+            return True
+        xy = None
+        skipping_stacked_guide = False
+        if not is_map_overlay_frame(frame):
+            hits = runtime.ocr(roi=FULL_ROI, frame=frame)
+            texts = [hit.text for hit in hits]
+            labels = [normalize_english_ocr_text(t) for t in texts]
+            if not _unknown_overlay_unsafe(labels):
+                monthly_card = _matches_blocking_overlay_texts(texts) == "monthly_card"
+                if monthly_card and _OVERLAY_SKIP_BUTTONS.intersection(labels):
+                    xy = _unknown_overlay_button_xy(hits, labels, _OVERLAY_SKIP_BUTTONS)
+                    skipping_stacked_guide = xy is not None
+                elif monthly_card and skipped_stacked_guide:
+                    # The upper Skip button is absent on this fresh frame. Claim the
+                    # now-visible daily reward using the existing monthly-card point.
+                    xy = BLOCKING_DISMISS_POINT
+                elif not monthly_card:
+                    xy = _unknown_overlay_button_xy(hits, labels, _UNKNOWN_OVERLAY_ACTIONS)
+        if runtime.stopped:
+            return False
+        if xy is not None and runtime.click(*xy, post_delay=0.45, hold_alt=True):
+            skipped_stacked_guide |= skipping_stacked_guide
+        else:
+            runtime.sleep(0.45)
+        if runtime.stopped:
+            return False
+        frame = runtime.capture()
+    return not runtime.stopped and not is_blocked(frame)
+
+
 def ensure_fishing_rod_equipped(
-    runtime,
-    adapter,
+    runtime: Runtime,
+    adapter: ForegroundInput,
     vision: FishingVision,
     *,
-    frame: np.ndarray | None = None,
+    frame: Frame | None = None,
     max_attempts: int = 3,
 ) -> bool:
     """Auto-switch to the fishing rod via the tool wheel if another tool is equipped.
@@ -3148,43 +3194,30 @@ def ensure_fishing_rod_equipped(
 
     # Already holding the fishing rod in active aiming (LMB held) or cast-in-water state:
     # the Tab wheel is disabled and the white rod icon shifts +70 px into ROD_ACTION_ACTIVE_ROI.
-    is_active_fn = getattr(vision, "is_fishing_rod_active", None)
-    if callable(is_active_fn) and is_active_fn(curr):
-        if hasattr(adapter, "buttons"):
-            set_left_hold(adapter, False, allow_background=False)
+    if vision.is_fishing_rod_active(curr):
+        set_left_hold(adapter, False, allow_background=False)
         runtime.sleep(0.35)
         chk = runtime.capture()
-        if chk is not None and vision.is_fishing_rod_equipped(chk):
+        if vision.is_fishing_rod_equipped(chk):
             runtime.log("检测到当前已处于持竿瞄准/抛竿状态，已自动复位为空闲持竿。", detail=True)
             return True
-        if (
-            chk is not None
-            and getattr(vision, "tool_tab_ready", False)
-            and not vision.is_tool_visible(chk)
-            and callable(getattr(adapter, "click_mouse", None))
-        ):
+        if vision.tool_tab_ready and not vision.is_tool_visible(chk):
             retract_cast_and_wait(runtime, adapter, vision)
             chk = runtime.capture()
-            if chk is not None and vision.is_fishing_rod_equipped(chk):
+            if vision.is_fishing_rod_equipped(chk):
                 runtime.log("检测到当前已处于抛竿/收线状态，已自动收竿复位为手持钓竿。", detail=True)
                 return True
-        if chk is not None and is_active_fn(chk):
+        if vision.is_fishing_rod_active(chk):
             runtime.log("检测到当前已手持钓竿（处于瞄准/抛竿状态），跳过工具轮盘切换。", detail=True)
             return True
-        if chk is not None:
-            curr = chk
+        curr = chk
 
     # If the bottom-right Tab HUD is hidden at startup (e.g. Esc phone menu, quick-food/bag
     # panel, 06:00 monthly card overlay, or lingering overeat confirmation dialog), clear it
     # before trying to open the tool wheel.
-    if (
-        curr is not None
-        and getattr(vision, "tool_tab_ready", False)
-        and not vision.is_tool_visible(curr)
-        and callable(getattr(runtime, "ocr", None))
-    ):
+    if vision.tool_tab_ready and not vision.is_tool_visible(curr):
         cleared, refreshed = dismiss_fishing_blocking_popup(runtime, curr)
-        if cleared and refreshed is not None:
+        if cleared:
             curr = refreshed
             if vision.is_fishing_rod_equipped(curr):
                 return True
@@ -3194,12 +3227,12 @@ def ensure_fishing_rod_equipped(
     tool_vk = _resolve_tool_ring_vk(runtime)
     attempts = max(1, int(max_attempts))
 
-    def _wheel_open(img: np.ndarray) -> bool:
+    def _wheel_open(img: Frame) -> bool:
         if runtime.find_text(("工具焕新", "工具换新"), roi=WHEEL_BADGE_ROI, frame=img) is not None:
             return True
         return vision.find_wheel_rod_slot(img) is not None
 
-    def _rod_highlighted(img: np.ndarray, slot_xy: tuple[int, int]) -> bool:
+    def _rod_highlighted(img: Frame, slot_xy: tuple[int, int]) -> bool:
         if vision.is_wheel_slot_highlighted(img, slot_xy):
             return True
         sx, sy = slot_xy
@@ -3209,8 +3242,7 @@ def ensure_fishing_rod_equipped(
     for _attempt in range(attempts):
         if runtime.stopped:
             return False
-        fg_fn = getattr(adapter, "foreground", None)
-        was_fg = bool(fg_fn()) if callable(fg_fn) else True
+        was_fg = adapter.foreground()
         adapter.check()
         if not was_fg:
             # Give Unity ~180ms after regaining OS focus so Raw Input re-binds before Tab down.
@@ -3242,7 +3274,7 @@ def ensure_fishing_rod_equipped(
                     slot_xy = detected_slot
 
                 vx = int(slot_xy[0] - WHEEL_CENTER_XY[0])
-                vy = round((slot_xy[1] - WHEEL_CENTER_XY[1]) / getattr(runtime, "capture_vertical_scale", 1.0))
+                vy = round((slot_xy[1] - WHEEL_CENTER_XY[1]) / runtime.capture_vertical_scale)
                 relative_camera(runtime.controller, vx, vy)
                 runtime.sleep(0.15)
                 sel_frame = runtime.capture()
@@ -3264,17 +3296,12 @@ def ensure_fishing_rod_equipped(
                 # and re-check for a menu (e.g. Esc phone mid-slide at frame 0) that finished opening.
                 runtime.sleep(0.18)
                 retry_frame = runtime.capture()
-                if retry_frame is not None:
-                    if vision.is_fishing_rod_equipped(retry_frame):
+                if vision.is_fishing_rod_equipped(retry_frame):
+                    return True
+                if vision.tool_tab_ready and not vision.is_tool_visible(retry_frame):
+                    cleared, refreshed = dismiss_fishing_blocking_popup(runtime, retry_frame)
+                    if cleared and vision.is_fishing_rod_equipped(refreshed):
                         return True
-                    if (
-                        getattr(vision, "tool_tab_ready", False)
-                        and not vision.is_tool_visible(retry_frame)
-                        and callable(getattr(runtime, "ocr", None))
-                    ):
-                        cleared, refreshed = dismiss_fishing_blocking_popup(runtime, retry_frame)
-                        if cleared and refreshed is not None and vision.is_fishing_rod_equipped(refreshed):
-                            return True
             continue
 
         runtime.sleep(0.42)
@@ -3296,7 +3323,7 @@ def ensure_fishing_rod_equipped(
         if _attempt + 1 < attempts and not runtime.stopped:
             runtime.sleep(0.22)
             recheck_frame = runtime.capture()
-            if recheck_frame is not None and vision.is_fishing_rod_equipped(recheck_frame):
+            if vision.is_fishing_rod_equipped(recheck_frame):
                 runtime.log("检测到当前未手持钓竿，已自动通过工具轮盘切换为钓竿。")
                 return True
 

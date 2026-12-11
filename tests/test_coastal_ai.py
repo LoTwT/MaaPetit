@@ -12,6 +12,7 @@ import numpy as np
 from maapetit.agent.action import coastal_fishing as cf_mod
 from maapetit.agent import coastal_ai as ai_mod
 from maapetit.agent import coastal_vision as cv_mod
+from maapetit.agent.game_keys import Binding
 
 
 class _FakeNet:
@@ -47,7 +48,7 @@ class TestCoastalAIHelpers(unittest.TestCase):
             (65.0, 124.0, 16.0, 10.0, 0.94, 0.01),  # overlapping the quest text
         ])
         with patch.object(cv_mod, "get_fish_detector", return_value=detector):
-            found = cv_mod.detect_fish_shadows(frame, ocean_mask=ocean)
+            found = cv_mod.detect_fish_shadows(frame, ocean_mask=ocean, tracker=cv_mod.CoastalAdaptiveTracker())
         self.assertEqual({(fish.cx, fish.cy) for fish in found}, {(250.0, 200.0), (1030.0, 200.0)})
 
     def test_red_reticle_survives_outside_tool_buttons_on_both_shores(self) -> None:
@@ -345,6 +346,9 @@ class TestCoastalAIHelpers(unittest.TestCase):
                 "left",
                 desired_offset_px=150.0,
                 near_feet_px=3000,
+                tracker=cf_mod.CoastalAdaptiveTracker(),
+                init_frame=np.zeros((720, 1280, 3), dtype=np.uint8),
+                init_ocean=np.zeros((720, 1280), dtype=np.uint8),
             )
 
         self.assertTrue(ok)
@@ -418,7 +422,10 @@ class TestCoastalAIHelpers(unittest.TestCase):
             patch.object(cf_mod.task_time, "monotonic", side_effect=_fake_mono),
         ):
             ok = action._bypass_pier_obstacle(
-                _FakeRuntime(), _FakeAdapter(), "right", desired_offset_px=150.0, near_feet_px=0
+                _FakeRuntime(), _FakeAdapter(), "right", desired_offset_px=150.0, near_feet_px=0,
+                tracker=cf_mod.CoastalAdaptiveTracker(),
+                init_frame=np.zeros((720, 1280, 3), dtype=np.uint8),
+                init_ocean=np.zeros((720, 1280), dtype=np.uint8),
             )
 
         self.assertTrue(ok)
@@ -479,6 +486,9 @@ class TestCoastalAIHelpers(unittest.TestCase):
                 "left",
                 desired_offset_px=150.0,
                 near_feet_px=0,
+                tracker=cf_mod.CoastalAdaptiveTracker(),
+                init_frame=np.zeros((720, 1280, 3), dtype=np.uint8),
+                init_ocean=np.zeros((720, 1280), dtype=np.uint8),
             )
 
         self.assertFalse(ok)
@@ -553,6 +563,9 @@ class TestCoastalAIHelpers(unittest.TestCase):
                 "right",
                 desired_offset_px=140.0,
                 near_feet_px=0,
+                tracker=cf_mod.CoastalAdaptiveTracker(),
+                init_frame=np.zeros((720, 1280, 3), dtype=np.uint8),
+                init_ocean=np.zeros((720, 1280), dtype=np.uint8),
             )
 
         self.assertFalse(ok)
@@ -637,6 +650,9 @@ class TestCoastalAIHelpers(unittest.TestCase):
                 "left",
                 desired_offset_px=55.0,
                 near_feet_px=30000,
+                tracker=cf_mod.CoastalAdaptiveTracker(),
+                init_frame=np.zeros((720, 1280, 3), dtype=np.uint8),
+                init_ocean=np.zeros((720, 1280), dtype=np.uint8),
             )
 
         self.assertTrue(ok)
@@ -726,6 +742,9 @@ class TestCoastalAIHelpers(unittest.TestCase):
                 "left",
                 desired_offset_px=55.0,
                 near_feet_px=0,
+                tracker=cf_mod.CoastalAdaptiveTracker(),
+                init_frame=np.zeros((720, 1280, 3), dtype=np.uint8),
+                init_ocean=np.zeros((720, 1280), dtype=np.uint8),
             )
 
         self.assertTrue(ok)
@@ -825,6 +844,9 @@ class TestCoastalAIHelpers(unittest.TestCase):
                 "right",
                 desired_offset_px=55.0,
                 near_feet_px=0,
+                tracker=cf_mod.CoastalAdaptiveTracker(),
+                init_frame=np.zeros((720, 1280, 3), dtype=np.uint8),
+                init_ocean=np.zeros((720, 1280), dtype=np.uint8),
             )
 
         self.assertTrue(ok)
@@ -840,7 +862,7 @@ class TestCoastalAIHelpers(unittest.TestCase):
         self.assertTrue(loc.ready)
         self.assertGreaterEqual(loc.keyframe_count, 10)
         # Blank frame returns None cleanly with zero false positives.
-        self.assertIsNone(loc.estimate_pose(np.zeros((720, 1280, 3), dtype=np.uint8)))
+        self.assertIsNone(loc.estimate_pose(np.zeros((720, 1280, 3), dtype=np.uint8), ocean_side="right"))
 
         # Ocean right (+Y patrol, yaw=0): WP1 (-58,-95) -> WP2 (-58,+165) -> WP3 (+160,+380).
         p_south = pp.PierPose(x=280.0, y=-420.0, yaw_deg=0.0, inliers=25, keyframe="v1_0185")
@@ -956,8 +978,8 @@ class TestCoastalAIHelpers(unittest.TestCase):
         class _FakePierLoc:
             ready = True
 
-            def estimate_pose(self, *_a, **_kw):
-                return next(pose_seq, None)
+            def estimate_pose_tracked(self, *_a, **_kw):
+                return (next(pose_seq, None), None)
 
         tiny_oc = np.zeros((720, 1280), dtype=np.uint8)
         tiny_oc[:180, 1175:] = 255
@@ -990,6 +1012,9 @@ class TestCoastalAIHelpers(unittest.TestCase):
                 "right",
                 desired_offset_px=55.0,
                 near_feet_px=0,
+                tracker=cf_mod.CoastalAdaptiveTracker(),
+                init_frame=np.zeros((720, 1280, 3), dtype=np.uint8),
+                init_ocean=np.zeros((720, 1280), dtype=np.uint8),
             )
 
         self.assertTrue(ok)
@@ -1055,8 +1080,8 @@ class TestCoastalAIHelpers(unittest.TestCase):
         class _FakePierLoc:
             ready = True
 
-            def estimate_pose(self, *_a, **_kw):
-                return next(pose_seq, None)
+            def estimate_pose_tracked(self, *_a, **_kw):
+                return (next(pose_seq, None), None)
 
         tiny_oc = np.zeros((720, 1280), dtype=np.uint8)
         shore_oc = np.zeros((720, 1280), dtype=np.uint8)
@@ -1091,6 +1116,9 @@ class TestCoastalAIHelpers(unittest.TestCase):
                 "right",
                 desired_offset_px=55.0,
                 near_feet_px=0,
+                tracker=cf_mod.CoastalAdaptiveTracker(),
+                init_frame=np.zeros((720, 1280, 3), dtype=np.uint8),
+                init_ocean=np.zeros((720, 1280), dtype=np.uint8),
             )
 
         self.assertTrue(ok)
@@ -1187,8 +1215,9 @@ class TestCoastalAIHelpers(unittest.TestCase):
                 _StrictAdapter(),
                 "left",
                 init_pose,
-                SimpleNamespace(ready=True),
+                SimpleNamespace(ready=True, estimate_pose_tracked=lambda *_a, **_kw: (None, None)),
                 desired_offset_px=45.0,
+                tracker=cf_mod.CoastalAdaptiveTracker(),
             )
         self.assertTrue(released[0])
 
@@ -1229,7 +1258,7 @@ class TestCoastalAIHelpers(unittest.TestCase):
             patch.object(cf_mod, "detect_ocean_side", return_value="left"),
             patch.object(action, "_walk_guarded", side_effect=lambda _rt, _ad, keys, *_a, **_kw: walks_a.append(tuple(keys)) or "ocean"),
         ):
-            side_a, ok_a = action._reacquire_lost_coast(rt_a, ad_a, "right", desired_offset_px=45.0, allow_map_return=False)
+            side_a, ok_a = action._reacquire_lost_coast(rt_a, ad_a, "right", desired_offset_px=45.0, allow_map_return=False, tracker=cf_mod.CoastalAdaptiveTracker())
         self.assertEqual((side_a, ok_a), ("left", True))
         self.assertEqual(walks_a, [("forward",)])
         # 18 scan steps (+280 = 5040px) + 2 exact rewind steps (-280) to land on step 16; never pitched up (dy == 0).
@@ -1258,7 +1287,7 @@ class TestCoastalAIHelpers(unittest.TestCase):
             patch.object(action, "_pitch_to_top_down", side_effect=lambda *_a, **_kw: pitch_restores.__setitem__(0, pitch_restores[0] + 1)),
             patch.object(action, "_walk_guarded", side_effect=lambda _rt, _ad, keys, *_a, **_kw: walks_b.append(tuple(keys)) or "ocean"),
         ):
-            side_b, ok_b = action._reacquire_lost_coast(rt_b, ad_b, "left", desired_offset_px=45.0, allow_map_return=False)
+            side_b, ok_b = action._reacquire_lost_coast(rt_b, ad_b, "left", desired_offset_px=45.0, allow_map_return=False, tracker=cf_mod.CoastalAdaptiveTracker())
         self.assertEqual((side_b, ok_b), ("right", True))
         self.assertTrue(any(dy < 0 for _, dy in cam_b))  # gently pitched up for horizon sweep
         self.assertEqual(pitch_restores[0], 1)  # restored full top-down before walking
@@ -1288,9 +1317,13 @@ class TestCoastalAIHelpers(unittest.TestCase):
             stopped = False
             controller = object()
             display_profile = cf_mod.DisplayProfile.WINDOWED
+            capture_vertical_scale = 1.0
 
             def capture(self):
                 return deep_sea_bgr
+
+            def ocr(self, *_a, **_kw):
+                return ()
 
             def sleep(self, _s):
                 pass
@@ -1302,8 +1335,9 @@ class TestCoastalAIHelpers(unittest.TestCase):
 
             def _foreground_input(self):
                 return SimpleNamespace(
-                    bindings={"forward": "W"},
+                    bindings={"forward": Binding("key", ord("W"))},
                     release=lambda: None,
+                    release_key=lambda _code: None,
                     check=lambda: None,
                 )
 
@@ -1313,11 +1347,15 @@ class TestCoastalAIHelpers(unittest.TestCase):
         )
         with (
             patch.object(cf_mod, "Runtime", return_value=_StartupRt()),
-            patch.object(cf_mod, "FishingVision", return_value=SimpleNamespace(bite_ready=True)),
+            patch.object(
+                cf_mod,
+                "FishingVision",
+                return_value=SimpleNamespace(bite_ready=True, tool_tab_ready=False, rod_action_ready=False),
+            ),
             patch.object(cf_mod, "CoastalVision", return_value=SimpleNamespace(reticle_ready=True)),
             patch.object(cf_mod, "FoodVision", return_value=SimpleNamespace(ready=False)),
             patch.object(cf_mod, "CoastalSampleCollector", return_value=SimpleNamespace(submit=lambda *a, **kw: None)),
-            patch.object(cf_mod, "FishingSessionTracker", return_value=SimpleNamespace(finish=lambda *a, **kw: None, fish_rarity={})),
+            patch.object(cf_mod, "FishingSessionTracker", return_value=SimpleNamespace(finish=lambda *a, **kw: None, try_detect_account=lambda *a, **kw: "default", fish_rarity={})),
             patch.object(action, "_pitch_to_top_down"),
             patch.object(cf_mod, "relative_camera", side_effect=lambda _c, dx, dy: (cam_c.append((dx, dy)), True)[1]),
             patch.object(cf_mod, "segment_open_ocean", side_effect=_seg_open_c),
@@ -1357,7 +1395,8 @@ class TestCoastalAIHelpers(unittest.TestCase):
             patch.object(action, "_walk_guarded", return_value="ocean"),
         ):
             side_d, ok_d, _ = action._scan_360_in_place(
-                rt_d, ad_d, scan_sign=1, fallback_side="right", raised=True
+                rt_d, ad_d, scan_sign=1, fallback_side="right", raised=True,
+                tracker=cf_mod.CoastalAdaptiveTracker(),
             )
         self.assertEqual((side_d, ok_d), ("left", True))
         total_up_d = sum(-dy for _, dy in cam_d if dy < 0)
@@ -1379,6 +1418,7 @@ class TestCoastalAIHelpers(unittest.TestCase):
         rt = SimpleNamespace(
             stopped=False,
             controller=object(),
+            capture_vertical_scale=1.0,
             capture=lambda: frame,
             sleep=_sleep,
             find_text=lambda *a, **kw: None,
@@ -1475,6 +1515,7 @@ class TestCoastalAIHelpers(unittest.TestCase):
         rt = SimpleNamespace(
             stopped=False,
             controller=object(),
+            capture_vertical_scale=1.0,
             capture=lambda: frame,
             sleep=_sleep,
             find_text=lambda *a, **kw: None,
@@ -1554,6 +1595,7 @@ class TestCoastalAIHelpers(unittest.TestCase):
         rt = SimpleNamespace(
             stopped=False,
             controller=object(),
+            capture_vertical_scale=1.0,
             capture=lambda: frame,
             sleep=_sleep,
             find_text=lambda *a, **kw: None,
@@ -1607,6 +1649,7 @@ class TestCoastalAIHelpers(unittest.TestCase):
         rt = SimpleNamespace(
             stopped=False,
             controller=object(),
+            capture_vertical_scale=1.0,
             capture=lambda: frame,
             sleep=_sleep,
             find_text=lambda *a, **kw: None,
@@ -1750,6 +1793,7 @@ class TestCoastalAIHelpers(unittest.TestCase):
         rt = SimpleNamespace(
             stopped=False,
             controller=object(),
+            capture_vertical_scale=1.0,
             capture=lambda: frame,
             sleep=_sleep,
             find_text=lambda *a, **kw: None,
@@ -1977,6 +2021,9 @@ class TestCoastalAIHelpers(unittest.TestCase):
                 "left",
                 desired_offset_px=55.0,
                 near_feet_px=0,
+                tracker=cf_mod.CoastalAdaptiveTracker(),
+                init_frame=np.zeros((720, 1280, 3), dtype=np.uint8),
+                init_ocean=np.zeros((720, 1280), dtype=np.uint8),
             )
 
         self.assertTrue(ok)
@@ -2047,7 +2094,10 @@ class TestCoastalAIHelpers(unittest.TestCase):
 
         fake_loc = SimpleNamespace(
             ready=True,
-            estimate_pose=lambda *_a, **_kw: pp.PierPose(x=180.0, y=320.0, yaw_deg=175.0, inliers=20, keyframe="v2_0060"),
+            estimate_pose_tracked=lambda *_a, **_kw: (
+                pp.PierPose(x=180.0, y=320.0, yaw_deg=175.0, inliers=20, keyframe="v2_0060"),
+                None,
+            ),
         )
         with (
             patch.object(cf_mod, "get_coastal_pier_localizer", return_value=fake_loc),
@@ -2061,7 +2111,10 @@ class TestCoastalAIHelpers(unittest.TestCase):
                 _FakeAdapter(),
                 "left",
                 desired_offset_px=55.0,
-                near_feet_px=30000,  # stale pre-pose on-deck value!
+                near_feet_px=30000,  # stale pre-pose on-deck value!,
+                tracker=cf_mod.CoastalAdaptiveTracker(),
+                init_frame=np.zeros((720, 1280, 3), dtype=np.uint8),
+                init_ocean=np.zeros((720, 1280), dtype=np.uint8),
             )
 
         self.assertTrue(ok)
@@ -2080,12 +2133,24 @@ class TestCoastalAIHelpers(unittest.TestCase):
             return t_now[0]
 
         class _ShuttleAdapter:
-            bindings = {"forward": "W", "backward": "S", "left": "A", "right": "D", "sprint": "Shift"}
+            bindings = {
+                "forward": Binding("key", ord("W")),
+                "backward": Binding("key", ord("S")),
+                "left": Binding("key", ord("A")),
+                "right": Binding("key", ord("D")),
+                "sprint": Binding("key", 0xA0),
+            }
+
+            def foreground(self):
+                return False
 
             def check(self):
                 pass
 
             def release(self):
+                pass
+
+            def release_key(self, _code):
                 pass
 
             def _down(self, _k):
@@ -2138,7 +2203,11 @@ class TestCoastalAIHelpers(unittest.TestCase):
         )
         with (
             patch.object(cf_mod, "Runtime", return_value=rt),
-            patch.object(cf_mod, "FishingVision", return_value=SimpleNamespace(bite_ready=False, tool_tab_ready=False)),
+            patch.object(
+                cf_mod,
+                "FishingVision",
+                return_value=SimpleNamespace(bite_ready=False, tool_tab_ready=False, rod_action_ready=False),
+            ),
             patch.object(cf_mod, "CoastalVision", return_value=SimpleNamespace(reticle_ready=False)),
             patch.object(cf_mod, "FoodVision", return_value=SimpleNamespace(ready=False)),
             patch.object(cf_mod, "CoastalSampleCollector", return_value=SimpleNamespace(submit=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not upload telemetry in shuttle test")))),
@@ -2204,7 +2273,10 @@ class TestCoastalAIHelpers(unittest.TestCase):
             return t_a[0]
 
         rt_a = SimpleNamespace(stopped=False, controller=object(), capture=lambda: frame, sleep=lambda _s: None, log=lambda *a, **kw: None)
-        loc_a = SimpleNamespace(ready=True, estimate_pose=lambda *_a, **_kw: next(poses_moving, None))
+        loc_a = SimpleNamespace(
+            ready=True,
+            estimate_pose_tracked=lambda *_a, **_kw: (next(poses_moving, None), None),
+        )
         with (
             patch.object(cf_mod, "segment_coastal_scene", side_effect=lambda *_a, **_kw: next(segs_moving, (right_oc, empty))),
             patch.object(cf_mod, "extend_ocean_with_surf", side_effect=lambda _f, oc, **_kw: oc),
@@ -2219,6 +2291,7 @@ class TestCoastalAIHelpers(unittest.TestCase):
                 pp.PierPose(x=295.0, y=-425.0, yaw_deg=0.0, inliers=20, keyframe="v1_0160"),
                 loc_a,
                 desired_offset_px=45.0,
+                tracker=cf_mod.CoastalAdaptiveTracker(),
             )
         self.assertEqual(res_a, "ok")
 
@@ -2238,7 +2311,10 @@ class TestCoastalAIHelpers(unittest.TestCase):
             return t_b[0]
 
         rt_b = SimpleNamespace(stopped=False, controller=object(), capture=lambda: frame, sleep=lambda _s: None, log=lambda *a, **kw: None)
-        loc_b = SimpleNamespace(ready=True, estimate_pose=_jitter_pose)
+        loc_b = SimpleNamespace(
+            ready=True,
+            estimate_pose_tracked=lambda *_a, **_kw: (_jitter_pose(), None),
+        )
         with (
             patch.object(cf_mod, "segment_coastal_scene", return_value=(empty, p_ahead)),
             patch.object(cf_mod, "extend_ocean_with_surf", side_effect=lambda _f, oc, **_kw: oc),
@@ -2253,6 +2329,7 @@ class TestCoastalAIHelpers(unittest.TestCase):
                 pp.PierPose(x=295.0, y=-425.0, yaw_deg=0.0, inliers=20, keyframe="v1_0160"),
                 loc_b,
                 desired_offset_px=45.0,
+                tracker=cf_mod.CoastalAdaptiveTracker(),
             )
         self.assertEqual(res_b, "blocked")
 
@@ -2383,6 +2460,7 @@ class TestCoastalAIHelpers(unittest.TestCase):
                 pp.PierPose(x=170.0, y=315.0, yaw_deg=180.0, inliers=25, keyframe="tl_nt_l1"),
                 loc_1,
                 desired_offset_px=45.0,
+                tracker=cf_mod.CoastalAdaptiveTracker(),
             )
         self.assertEqual(res_1, "lost")
         self.assertEqual(
@@ -2423,6 +2501,7 @@ class TestCoastalAIHelpers(unittest.TestCase):
                 pp.PierPose(x=170.0, y=315.0, yaw_deg=180.0, inliers=25, keyframe="tl_nt_l1"),
                 loc_2,
                 desired_offset_px=45.0,
+                tracker=cf_mod.CoastalAdaptiveTracker(),
             )
         self.assertEqual(res_2, "lost")
         self.assertLessEqual(len(held_history_2), 2, f"wall-clock cap must bound lag coasting: {held_history_2}")
@@ -2558,6 +2637,7 @@ class TestCoastalAIHelpers(unittest.TestCase):
                 desired_offset_px=45.0,
                 init_frame=frame,
                 init_ocean=empty,
+                tracker=cf_mod.CoastalAdaptiveTracker(),
             )
         self.assertTrue(ok)
         self.assertEqual(action._last_pier_bypass_mode, "3dof")
@@ -2602,7 +2682,6 @@ class TestCoastalAIHelpers(unittest.TestCase):
             ahead_px=0,
             near_feet_px=0,
             total_px=6328,
-            pier_cx=375.0,
             pier_bottom_y=714.0,
             blocking_center=False,
             pier_left_x=209.0,
@@ -2616,7 +2695,6 @@ class TestCoastalAIHelpers(unittest.TestCase):
             ahead_px=0,
             near_feet_px=0,
             total_px=40000,
-            pier_cx=375.0,
             pier_bottom_y=620.0,
             blocking_center=False,
             pier_left_x=180.0,
@@ -2692,6 +2770,7 @@ class TestCoastalAIHelpers(unittest.TestCase):
                 pp.PierPose(x=120.0, y=-240.0, yaw_deg=1.0, inliers=26, keyframe="p2_r03"),
                 _Loc(),
                 desired_offset_px=45.0,
+                tracker=cf_mod.CoastalAdaptiveTracker(),
             )
         self.assertEqual(res_r, "ok")
         # Tick 1 (at x=-17.1, y=-131.8) must hold diagonal `forward+left`, never pure `forward`.
@@ -2707,13 +2786,10 @@ class TestCoastalAIHelpers(unittest.TestCase):
             pp.PierPose(x=265.0, y=-310.0, yaw_deg=-172.0, inliers=24, keyframe="p2_l11"),
         ])
         coast_low = SimpleNamespace(
-            ocean_side="left",
             ocean_ratio=0.097,
             ahead_x=403.0,
             side_x=447.0,
             steer_err_x=-179.7,
-            ahead_rows=20,
-            side_rows=14,
             has_ahead_coast=True,
             front_ocean_ratio=0.0,
             inland_ocean_ratio=0.0,
@@ -2740,6 +2816,7 @@ class TestCoastalAIHelpers(unittest.TestCase):
                 pp.PierPose(x=-50.0, y=105.0, yaw_deg=-178.0, inliers=28, keyframe="p2_l05"),
                 _LocL(),
                 desired_offset_px=45.0,
+                tracker=cf_mod.CoastalAdaptiveTracker(),
             )
         self.assertEqual(res_l, "ok")
         self.assertFalse(any("backward" in s for s in held_history))
@@ -2756,7 +2833,6 @@ class TestCoastalAIHelpers(unittest.TestCase):
             ahead_px=25000,
             near_feet_px=0,
             total_px=104000,
-            pier_cx=220.0,
             pier_bottom_y=512.0,
             blocking_center=False,
             pier_left_x=0.0,
@@ -2765,25 +2841,19 @@ class TestCoastalAIHelpers(unittest.TestCase):
             side_front_px=89000,
         )
         coast_inland = SimpleNamespace(
-            ocean_side="left",
             ocean_ratio=0.05,
             ahead_x=200.0,
             side_x=200.0,
             steer_err_x=-350.0,
-            ahead_rows=10,
-            side_rows=10,
             has_ahead_coast=True,
             front_ocean_ratio=0.0,
             inland_ocean_ratio=0.0,
         )
         coast_shore_l = SimpleNamespace(
-            ocean_side="left",
             ocean_ratio=0.16,
             ahead_x=560.0,
             side_x=575.0,
             steer_err_x=-20.0,
-            ahead_rows=20,
-            side_rows=20,
             has_ahead_coast=True,
             front_ocean_ratio=0.0,
             inland_ocean_ratio=0.0,
@@ -2816,6 +2886,7 @@ class TestCoastalAIHelpers(unittest.TestCase):
                 pp.PierPose(x=-50.0, y=-115.0, yaw_deg=-178.0, inliers=24, keyframe="p2_l07"),
                 _LocOff(),
                 desired_offset_px=45.0,
+                tracker=cf_mod.CoastalAdaptiveTracker(),
             )
         self.assertEqual(res_off, "ok")
         self.assertIn(frozenset({"forward", "left"}), held_history)
@@ -2856,6 +2927,7 @@ class TestCoastalAIHelpers(unittest.TestCase):
                     pts=np.zeros((24, 2), dtype=np.float32),
                     desc=np.zeros((24, 128), dtype=np.float32),
                 ),
+                tracker=cf_mod.CoastalAdaptiveTracker(),
             )
         self.assertEqual(res_clear, "ok")
         self.assertEqual(saw_vo_anchor_after_clear[0], None)

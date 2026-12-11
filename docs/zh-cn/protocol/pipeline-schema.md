@@ -95,7 +95,7 @@ MaaPetit 注册了 1 个自定义识别器 `maapetit.ui_template`（位于 `agen
 | `resource/model/ocr/det.onnx` | `9,893,172` | PP-OCRv6 small 文本区域检测 | MaaFramework 内置 OCR 引擎 |
 | `resource/model/ocr/rec.onnx` | `21,146,753` | PP-OCRv6 small 中英文本行识别 | MaaFramework 内置 OCR 引擎 |
 | `resource/model/ocr/keys.txt` | `93,655` | PP-OCRv6 识别字符表 | MaaFramework 内置 OCR 引擎 |
-| `resource/model/fish/fish_det.onnx` | `12,706,973` | 钓鱼水面鱼影定位与形态检测 | `agent/ort_ctypes.py` 直调 `onnxruntime_maa.dll`（缺失时回退 `cv2.dnn`） |
+| `resource/model/fish/fish_det.onnx` | `12,706,984` | 钓鱼水面鱼影定位与形态检测 | `agent/ort_ctypes.py` 直调 `onnxruntime_maa.dll`（缺失时回退 `cv2.dnn`） |
 | `resource/model/coastal/coastal_seg.onnx` | `7,650,710` | 海岸巡逻水岸线、沙滩与障碍物语义分割 | `agent/coastal_ai.py` 通过 `ort_ctypes.py` 推理 |
 | `resource/model/coastal/reticle_cls.onnx` | `224,536` | 海岸抛竿水花/准星状态二分类 | `agent/coastal_ai.py` 通过 `ort_ctypes.py` 推理 |
 

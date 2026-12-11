@@ -4,10 +4,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock
 
 import cv2
 import numpy as np
 
+from maapetit.agent.daily.runtime import FULL_ROI, OCRHit
 from maapetit.agent.fishing_vision import (
     BLOCKING_MODAL_ROI,
     BLOCKING_PROMPT_ROI,
@@ -17,6 +19,7 @@ from maapetit.agent.fishing_vision import (
     dismiss_fishing_blocking_popup,
     has_fishing_blocking_popup_cue,
     has_fishing_guide_popup,
+    recover_unknown_fishing_overlay,
 )
 
 # Measured on a real 16:10 fullscreen capture: pill spans x 535..746, y 565..615 in 1280x720.
@@ -139,7 +142,6 @@ class GuideConfirmDetectorTests(unittest.TestCase):
     def test_bright_scenery_never_triggers_the_detector(self) -> None:
         self.assertIsNone(detect_guide_confirm_popup(np.full((720, 1280, 3), (200, 220, 235), np.uint8)))
         self.assertIsNone(detect_guide_confirm_popup(np.zeros((720, 1280, 3), np.uint8)))
-        self.assertIsNone(detect_guide_confirm_popup(None))
         self.assertIsNone(detect_guide_confirm_popup(np.zeros((40, 60, 3), np.uint8)))
 
     def test_pill_on_bright_backdrop_and_off_center_pills_are_rejected(self) -> None:
@@ -190,6 +192,110 @@ class GuideConfirmDismissTests(unittest.TestCase):
         self.assertEqual(runtime.clicks[:2], [(*GUIDE_CONFIRM_BUTTON_POINT, False),
                                               (*GUIDE_CONFIRM_BUTTON_POINT, True)])
         self.assertTrue(runtime.keys)
+
+
+class UnknownFishingOverlayTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.blocked = np.zeros((720, 1280, 3), dtype=np.uint8)
+        self.idle = np.ones_like(self.blocked)
+        self.box = (1110, 642, 48, 25)
+        self.runtime = SimpleNamespace(
+            stopped=False, ocr=Mock(return_value=[]), click=Mock(return_value=True),
+            sleep=Mock(), capture=Mock(return_value=self.blocked),
+        )
+
+    def recover(self) -> bool:
+        return recover_unknown_fishing_overlay(
+            self.runtime, self.blocked, is_blocked=lambda frame: frame is not self.idle,
+        )
+
+    def test_guide_can_advance_and_recover_on_the_fifth_click(self) -> None:
+        self.runtime.ocr.side_effect = [
+            [OCRHit(label, self.box)] for label in ("下一个", "下一步", "继续", "Next", "Skip")
+        ]
+        self.runtime.capture.side_effect = [self.blocked] * 4 + [self.idle]
+        self.assertTrue(self.recover())
+        self.assertEqual(self.runtime.click.call_count, 5)
+        self.runtime.click.assert_called_with(1134, 654, post_delay=0.45, hold_alt=True)
+        self.assertEqual(self.runtime.ocr.call_args.kwargs["roi"], FULL_ROI)
+
+    def test_stacked_guide_is_skipped_before_claiming_monthly_card(self) -> None:
+        monthly = np.full_like(self.blocked, 20)
+        title = OCRHit("种星月卡每日福利", (630, 270, 160, 25))
+        skip = OCRHit("跳过", self.box)
+        claim = OCRHit("点击任意处领取奖励", (540, 675, 200, 25))
+        ordinary_continue = OCRHit("继续", (600, 564, 55, 26))
+
+        def ocr(*, roi, frame):
+            if roi == BLOCKING_MODAL_ROI:
+                return [title]
+            if roi == BLOCKING_PROMPT_ROI:
+                return [claim]
+            return [title, claim, skip, ordinary_continue] if frame is self.blocked else [title, claim]
+
+        self.runtime.ocr.side_effect = ocr
+        cleared, frame = dismiss_fishing_blocking_popup(
+            self.runtime, self.blocked, defer_monthly_card_with_skip=True,
+        )
+        self.assertFalse(cleared)
+        self.assertIs(frame, self.blocked)
+        self.runtime.click.assert_not_called()
+
+        self.runtime.capture.side_effect = [monthly, self.idle]
+        self.assertTrue(self.recover())
+        self.assertEqual(
+            [call.args for call in self.runtime.click.call_args_list],
+            [(1134, 654), (640, 675)],
+        )
+
+    def test_monthly_card_is_never_clicked_while_skip_remains_visible(self) -> None:
+        self.runtime.ocr.return_value = [
+            OCRHit("种星月卡每日福利", (630, 270, 160, 25)), OCRHit("Skip", self.box),
+        ]
+        self.assertFalse(self.recover())
+        self.assertEqual([call.args for call in self.runtime.click.call_args_list], [(1134, 654)] * 5)
+
+    def test_click_blank_to_close_uses_the_confirmed_prompt_position(self) -> None:
+        self.runtime.ocr.return_value = [OCRHit("点击空白处关闭。", (540, 638, 200, 26))]
+        self.runtime.capture.return_value = self.idle
+        self.assertTrue(self.recover())
+        self.runtime.click.assert_called_once_with(640, 651, post_delay=0.45, hold_alt=True)
+        self.runtime.capture.assert_called_once_with()
+
+    def test_unresolved_overlay_stops_after_five_attempts(self) -> None:
+        self.runtime.ocr.return_value = [OCRHit("跳过", self.box)]
+        self.assertFalse(self.recover())
+        self.assertEqual(self.runtime.click.call_count, 5)
+        self.assertEqual(self.runtime.capture.call_count, 5)
+
+    def test_unsafe_or_ambiguous_words_are_never_clicked(self) -> None:
+        skip = OCRHit("跳过", self.box)
+        close_prompt = OCRHit("点击空白处关闭", (540, 638, 200, 26))
+        for hits in (
+            [], [OCRHit("点击继续下一步", self.box)], [OCRHit("Skip", self.box, 0.4)],
+            [OCRHit("说明：点击空白处关闭后继续", close_prompt.box)],
+            [close_prompt, OCRHit("支付", (540, 110, 80, 25))],
+            [close_prompt, skip],
+            [skip, OCRHit("支付", (540, 110, 80, 25))],
+            [skip, OCRHit("Delete items", (540, 110, 80, 25))],
+            [skip, OCRHit("继续", (620, 550, 60, 25))],
+        ):
+            with self.subTest(hits=hits):
+                self.runtime.ocr.return_value = hits
+                self.runtime.ocr.reset_mock()
+                self.assertFalse(self.recover())
+                self.assertEqual(self.runtime.ocr.call_count, 5)
+                self.runtime.click.assert_not_called()
+
+    def test_manual_stop_after_ocr_prevents_clicking(self) -> None:
+        def stop_during_ocr(**_):
+            self.runtime.stopped = True
+            return [OCRHit("跳过", self.box)]
+
+        self.runtime.ocr.side_effect = stop_during_ocr
+        self.assertFalse(self.recover())
+        self.runtime.click.assert_not_called()
+        self.runtime.capture.assert_not_called()
 
 
 if __name__ == "__main__":
