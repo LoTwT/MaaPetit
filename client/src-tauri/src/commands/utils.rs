@@ -133,6 +133,7 @@ pub fn handle_task_callback(
     } else {
         super::telemetry::on_task_finished(instance_id, task_id, is_succeeded);
         let _ = app.emit("fishing-stats-changed", ());
+        let _ = app.emit("redeem-codes-changed", ());
     }
     if all_done {
         super::telemetry::on_run_finished(instance_id);

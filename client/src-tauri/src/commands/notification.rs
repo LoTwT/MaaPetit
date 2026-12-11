@@ -308,6 +308,14 @@ async fn send_legacy_webhook(
     let url = template
         .replace("{title}", &urlencoding::encode(title))
         .replace("{content}", &urlencoding::encode(content));
+    let url_bytes = reqwest::Url::parse(&url).map_or(url.len(), |parsed| parsed.as_str().len());
+    if url_bytes > 2_000 {
+        log::warn!(
+            "notification operation=legacy_webhook url_bytes={} above_4096={}",
+            url_bytes,
+            url_bytes > 4_096
+        );
+    }
     let response = http_client(NotificationOperation::LegacyWebhook, CHANNEL_TIMEOUT_SECS)?
         .get(&url)
         .send()
@@ -471,7 +479,7 @@ fn parse_custom_headers(
         let name_parsed = reqwest::header::HeaderName::from_bytes(name.as_bytes())
             .map_err(|_| format!("请求头第 {line_no} 行名称无效"))?;
         if !seen.insert(name.to_ascii_lowercase()) {
-            return Err(format!("请求头 {name} 重复"));
+            return Err(format!("请求头第 {line_no} 行名称重复"));
         }
         let value_parsed = reqwest::header::HeaderValue::from_str(value.trim())
             .map_err(|_| format!("请求头第 {line_no} 行的值无效"))?;
@@ -1611,6 +1619,92 @@ mod tests {
             }
         }
         data
+    }
+
+    #[test]
+    fn legacy_get_attempts_full_encoded_url_at_and_above_warning_thresholds() {
+        use std::io::Write;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut request_lines = Vec::new();
+            for _ in 0..5 {
+                let mut stream = accept_with_timeout(listener.try_clone().unwrap())
+                    .expect("missing GET request");
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let request = String::from_utf8(read_full_http_request(&mut stream)).unwrap();
+                request_lines.push(request.lines().next().unwrap().to_owned());
+                stream
+                    .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                    .unwrap();
+            }
+            request_lines
+        });
+        let config: NotificationConfig = serde_json::from_value(serde_json::json!({
+            "id": "mock",
+            "type": "legacyWebhook",
+            "url": format!("http://{address}/通知?t={{title}}&c={{content}}&fixed=yes"),
+        }))
+        .unwrap();
+        let encoded_prefix = "/%E9%80%9A%E7%9F%A5?t=%E9%B1%BC%21&c=%7Btitle%7D%F0%9F%A6%80";
+        let suffix = "&fixed=yes";
+        let fixed_bytes = format!("http://{address}{encoded_prefix}{suffix}").len();
+        let expected: Vec<_> = [2_000, 2_001, 4_096, 4_097, 8_192]
+            .into_iter()
+            .map(|size| {
+                let padding = "a".repeat(size - fixed_bytes);
+                let content = format!("{{title}}🦀{padding}");
+                run_async(send_legacy_webhook(&config, "鱼!", &content)).unwrap();
+                format!("GET {encoded_prefix}{padding}{suffix} HTTP/1.1")
+            })
+            .collect();
+        assert_eq!(server.join().unwrap(), expected);
+    }
+
+    #[test]
+    fn custom_post_keeps_headers_and_expands_json_strings_once() {
+        use std::io::Write;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut stream = accept_with_timeout(listener).expect("missing POST request");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let request = String::from_utf8(read_full_http_request(&mut stream)).unwrap();
+            stream
+                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            request
+        });
+        let config: NotificationConfig = serde_json::from_value(serde_json::json!({
+            "id": "mock",
+            "type": "customWebhook",
+            "url": format!("http://{address}/notify"),
+            "headers": "X-Existing: old-value",
+            "body": r#"{"title":"{title}","content":"{content}","time":"{time}"}"#,
+        }))
+        .unwrap();
+        let title = "\"header\" 🦀";
+        let content = "line one\nline two\\{time} {title} {content}";
+        run_async(send_custom_webhook(&config, title, content)).unwrap();
+
+        let request = server.join().unwrap();
+        let (headers, body) = request.split_once("\r\n\r\n").unwrap();
+        assert!(headers.starts_with("POST /notify HTTP/1.1\r\n"));
+        assert!(headers
+            .to_ascii_lowercase()
+            .contains("\r\nx-existing: old-value"));
+        let body: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(body["title"], title);
+        assert_eq!(body["content"], content);
+        assert!(body["time"]
+            .as_str()
+            .is_some_and(|time| !time.is_empty() && time != "{time}"));
     }
 
     fn test_diagnostic(

@@ -33,10 +33,12 @@ from maapetit.agent.claim_assist import (
     FOOTPRINTS_SCROLL_WHEEL_DELTA,
     FOOTPRINTS_SCROLL_WHEEL_STEPS,
     FOOTPRINTS_SIDEBAR_ROI,
+    REWARD_POPUP_PROMPT_ROI,
     claim_encyclopedia_category_page,
     claim_encyclopedia_collection_value_page,
     claim_footprints_current_page,
     encyclopedia_main_target,
+    find_encyclopedia_group_gifts,
     find_gift_badges_roi,
     is_encyclopedia_main_header,
     is_encyclopedia_value_header,
@@ -1282,6 +1284,144 @@ class TestResidentCollectionClaimAssist(unittest.TestCase):
         )
         self.assertEqual(got_stuck, 1)
         self.assertEqual(len(stuck_clicks), 2)
+
+    def test_encyclopedia_group_gift_jump_and_claim_without_expanding_empty_milestone_bar(self) -> None:
+        if not self.vision.ready:
+            self.skipTest("gift_badge template missing")
+        tpl = self.vision.badge_template
+        assert tpl is not None
+        th, tw = tpl.shape[:2]
+
+        # Page 1: active top sub-tab badge + unbadged 收集度 capsule + floating right-side jump gift (~40x40)
+        # + dark charcoal incomplete chest (must be ignored) + orange distractor circle (must be ignored).
+        page_jump = np.full((720, 1280, 3), (232, 244, 245), dtype=np.uint8)
+        page_jump[45:63, 686:714] = (60, 220, 245)  # selected yellow tab
+        self._paste_circular_badge(page_jump, tpl, 718, 24, scale_x=1.0, scale_y=1.0)
+        page_jump[140:260, 100:1050] = (205, 220, 215)  # distinct page-1 content stripe
+        cv2.circle(page_jump, (1156, 102), 19, (45, 50, 58), -1)  # dark charcoal incomplete group chest
+        cv2.circle(page_jump, (460, 400), 22, (35, 130, 245), -1)  # solid orange distractor
+        self._paste_circular_badge(page_jump, tpl, 1161, 582, scale_x=2.0, scale_y=2.0)
+
+        # Page 2 (after clicking floating jump button): completed per-group chest (~38x38 orange gift + '!' + gold bar).
+        page_chest = np.full((720, 1280, 3), (232, 244, 245), dtype=np.uint8)
+        page_chest[45:63, 686:714] = (60, 220, 245)
+        self._paste_circular_badge(page_chest, tpl, 718, 24, scale_x=1.0, scale_y=1.0)
+        page_chest[420:540, 100:1050] = (175, 200, 195)  # distinct page-2 content stripe (causes frame_changed)
+        page_chest[378:389, 1143:1182] = (75, 210, 250)  # golden completion bar below chest
+        self._paste_circular_badge(page_chest, tpl, 1162, 361, scale_x=1.9, scale_y=1.9)
+        cv2.circle(page_chest, (1181, 349), 8, (45, 125, 245), -1)  # orange '!' corner badge
+
+        # Clean page after claiming the group reward (no top badge, no orange chest).
+        page_done = np.full((720, 1280, 3), (232, 244, 245), dtype=np.uint8)
+        page_done[45:63, 686:714] = (60, 220, 245)
+        page_done[420:540, 100:1050] = (175, 200, 195)
+
+        # Standalone detector checks (including 16:10 0.9y squeeze & non-confusion with 20x20 corner badges).
+        self.assertEqual(len(find_encyclopedia_group_gifts(page_jump, tpl)), 1)
+        self.assertEqual(len(find_encyclopedia_group_gifts(page_chest, tpl)), 1)
+        self.assertEqual(find_encyclopedia_group_gifts(page_done, tpl), [])
+
+        # A small 20x20 corner badge in the right column must NOT trigger the large group-gift detector.
+        small_in_right = page_done.copy()
+        small_in_right[220 : 220 + th, 1145 : 1145 + tw] = tpl
+        self.assertEqual(find_encyclopedia_group_gifts(small_in_right, tpl), [])
+        self.assertEqual(len(find_gift_badges_roi(small_in_right, tpl, (1100, 82, 130, 540))), 1)
+
+        # Standalone right-column group chest triggers resident pre-screen even without a top-tab badge.
+        chest_only = page_chest.copy()
+        chest_only[0:76, 340:940] = (180, 225, 160)
+        self.assertTrue(self.vision.has_encyclopedia_cue(chest_only))
+        self.assertFalse(self.vision.has_encyclopedia_cue(page_done))
+
+        # End-to-end category claim: jump button -> group chest -> reward popup -> done (never expands 收集度).
+        stage = ["jump"]
+        clicks: list[tuple[int, int]] = []
+        scrolls: list[tuple[int, int, int, int, float]] = []
+        popup_frame = np.full((720, 1280, 3), (40, 45, 50), dtype=np.uint8)
+
+        class _FakeRuntime:
+            stopped = False
+
+            def find_text(self, keywords, *, roi=None, frame=None, exact=False):
+                del frame, exact
+                kws = (keywords,) if isinstance(keywords, str) else tuple(keywords)
+                if stage[0] == "popup" and roi == REWARD_POPUP_PROMPT_ROI and "点击屏幕继续" in kws:
+                    return SimpleNamespace(text="点击屏幕继续", box=(560, 640, 160, 30))
+                if stage[0] == "jump" and roi == ENCYCLOPEDIA_CAPSULE_ROI and "收集度" in kws:
+                    return SimpleNamespace(text="海岸生物收集度", box=(100, 635, 160, 35))
+                return None
+
+        def _capture():
+            return {
+                "jump": page_jump,
+                "chest": page_chest,
+                "popup": popup_frame,
+                "done": page_done,
+            }[stage[0]]
+
+        def _click(x: int, y: int, _delay: float) -> bool:
+            clicks.append((x, y))
+            if stage[0] == "jump" and abs(x - 1161) <= 8 and abs(y - 582) <= 8:
+                stage[0] = "chest"
+            elif stage[0] == "chest" and abs(x - 1162) <= 8 and abs(y - 361) <= 8:
+                stage[0] = "popup"
+            elif stage[0] == "popup":
+                stage[0] = "done"
+            return True
+
+        got = claim_encyclopedia_category_page(
+            _FakeRuntime(),
+            tpl,
+            return_to_main=False,
+            capture_fn=_capture,
+            click_fn=_click,
+            scroll_fn=lambda *a: (scrolls.append(a), True)[1],
+            is_stopped=lambda: False,
+        )
+        self.assertEqual(got, 1)
+        self.assertEqual(stage[0], "done")
+        self.assertEqual(scrolls, [])
+        self.assertNotIn((180, 656), clicks, "must not expand empty 收集度 bar when jump/group gift exists")
+        self.assertEqual(len(clicks), 3)
+        self.assertAlmostEqual(clicks[0][0], 1161, delta=5)
+        self.assertAlmostEqual(clicks[0][1], 582, delta=5)
+        self.assertAlmostEqual(clicks[1][0], 1162, delta=5)
+        self.assertAlmostEqual(clicks[1][1], 361, delta=5)
+
+        # 16:10 vertically compressed (0.9y) group chest claimed in-place (no modal) & stuck-icon retry guard.
+        chest_16x10 = page_done.copy()
+        self._paste_circular_badge(chest_16x10, tpl, 1162, 330, scale_x=1.9, scale_y=1.9 * 0.9)
+        claimed_inplace = [False]
+        inplace_clicks: list[tuple[int, int]] = []
+
+        def _click_inplace(x: int, y: int, _d: float) -> bool:
+            inplace_clicks.append((x, y))
+            if abs(x - 1162) <= 8 and abs(y - 330) <= 8:
+                claimed_inplace[0] = True
+            return True
+
+        got_inplace = claim_encyclopedia_category_page(
+            _FakeRuntime(),
+            tpl,
+            return_to_main=False,
+            capture_fn=lambda: page_done if claimed_inplace[0] else chest_16x10,
+            click_fn=_click_inplace,
+            is_stopped=lambda: False,
+        )
+        self.assertEqual(got_inplace, 1)
+        self.assertEqual(len(inplace_clicks), 1)
+
+        stuck_clicks: list[tuple[int, int]] = []
+        got_stuck_group = claim_encyclopedia_category_page(
+            _FakeRuntime(),
+            tpl,
+            return_to_main=False,
+            capture_fn=lambda: chest_16x10,
+            click_fn=lambda x, y, _d: (stuck_clicks.append((x, y)), True)[1],
+            is_stopped=lambda: False,
+        )
+        self.assertEqual(got_stuck_group, 0)
+        self.assertEqual(len(stuck_clicks), 1)
 
 
 def _make_dialogue_text_frame(seed: int) -> np.ndarray:

@@ -121,6 +121,8 @@ function normalizeSettings(
       enable: raw.delivery?.enable ?? false,
       sendWhenComplete: raw.delivery?.sendWhenComplete ?? true,
       sendWhenError: raw.delivery?.sendWhenError ?? true,
+      detailLevel: raw.delivery?.detailLevel === 'compact' ? 'compact' : 'detailed',
+      includeFishingStats: raw.delivery?.includeFishingStats !== false,
     },
     configs,
   };
@@ -151,10 +153,10 @@ export function loadExternalNotificationSettings(
   if (isMalformed(settings.externalNotification)) {
     console.warn('[notification] externalNotification 配置结构损坏，已回退到旧版推送配置迁移');
   }
-  const legacyUrl = (settings.runResultWebhook ?? '').trim();
+  const legacyUrl = asString(settings.runResultWebhook).trim();
   if (legacyUrl) {
     return {
-      delivery: { enable: true, sendWhenComplete: true, sendWhenError: true },
+      delivery: { ...defaultExternalNotificationSettings.delivery, enable: true },
       configs: [{ id: generateId(), type: 'legacyWebhook', url: legacyUrl }],
     };
   }

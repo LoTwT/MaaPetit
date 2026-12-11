@@ -1428,7 +1428,10 @@ class CoastalFishingAction(BaseFishingAction):
         def _send_yaw(dx_val: int) -> None:
             nonlocal sent_yaw_dx
             if dx_val != 0:
-                relative_camera(runtime.controller, int(dx_val), 0)
+                # SmoothTurnServo already paces its own S-curve steps against a 4.8s wall-clock
+                # deadline (`cfg.max_duration_s`); stacking humanized sub-stepping on top would
+                # blow that budget and desync the servo's timing-based convergence logic.
+                relative_camera(runtime.controller, int(dx_val), 0, humanize=False)
                 sent_yaw_dx += int(dx_val)
                 self._last_smooth_turn_net_yaw_dx = sent_yaw_dx
 
@@ -4564,7 +4567,7 @@ class CoastalFishingAction(BaseFishingAction):
                         },
                     )
                     search_dx = -165 if ocean_side == "left" else 165
-                    relative_camera(runtime.controller, search_dx, 0)
+                    relative_camera(runtime.controller, search_dx, 0, humanize=False)
                     runtime.sleep(0.10)
                     continue
                 lost_coast_ticks = 0
@@ -4617,7 +4620,7 @@ class CoastalFishingAction(BaseFishingAction):
                         adapter._up(fwd_b)
                         walking = False
                     dx = steer_dx
-                    relative_camera(runtime.controller, dx, 0)
+                    relative_camera(runtime.controller, dx, 0, humanize=False)
                     last_err_x = err_x
                     prev_motion_frame = None
                     turn_in_place_ticks += 1
@@ -4702,7 +4705,7 @@ class CoastalFishingAction(BaseFishingAction):
                 turn_in_place_yaw_accum = 0
 
                 if steer_dx != 0:
-                    relative_camera(runtime.controller, steer_dx, 0)
+                    relative_camera(runtime.controller, steer_dx, 0, humanize=False)
                 last_err_x = err_x
 
                 # 7. Hold forward key to patrol along the shoreline & sync no-stamina auto-sprint.

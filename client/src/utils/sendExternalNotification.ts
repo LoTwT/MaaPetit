@@ -3,6 +3,7 @@ import { useAppStore } from '@/stores/appStore';
 import type { LastNotificationDispatch } from '@/stores/types';
 import type { ExternalNotificationConfig } from '@/types/config';
 import { loggers } from '@/utils/logger';
+import i18n from '@/i18n';
 
 const log = loggers.app;
 
@@ -55,16 +56,17 @@ export async function dispatchExternalNotification(
           type: channelResult.type,
           error: channelResult.error ?? null,
         });
-        log.warn(`外部通知发送失败 (${channelResult.type}):`, channelResult.error ?? '');
+        log.warn(i18n.t('notificationReport.reportDispatchError'));
       }
     }
     recordDispatch(channelResults.length, channelResults.length - failures.length, failures, source);
-  } catch (error) {
-    log.warn('外部通知发送失败:', error);
+  } catch {
+    const message = i18n.t('notificationReport.reportDispatchError');
+    log.warn(message);
     recordDispatch(
       configs.length,
       0,
-      configs.map((config) => ({ id: config.id, type: config.type, error: String(error) })),
+      configs.map((config) => ({ id: config.id, type: config.type, error: message })),
       source,
     );
   }

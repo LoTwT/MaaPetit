@@ -62,6 +62,20 @@ Control what happens when you click into another window while tasks are running 
 > [!WARNING]
 > Tasks that require continuous foreground camera movement or character steering (3D Auto-Navigation, Galactic Bazaar Daily Social when departing from your home planet, and all Auto-Fishing modes) are marked **Foreground only** and skipped automatically while `Background Mode` is selected. Switch back to `Auto-Pause` or `Refocus Game` before running them.
 
+## Mouse/Camera Motion Style
+
+Every simulated camera turn and mouse correction (coastline steering, 180-degree turnarounds, reticle aiming, beacon tracking) is paced by **Settings -> Task Settings -> Runtime Behavior -> Mouse/Camera Motion Style**:
+
+| Style | Pacing | Notes |
+| --- | --- | --- |
+| `Instant (default, original speed, no smoothing)` (default) | Sends every move in one single step | Identical speed and behavior to builds before this feature existed |
+| `Brisk` | A light eased burst of smaller steps | Noticeably quicker than `Natural`, still smoother than `Instant` |
+| `Natural` | A smoothly eased burst of smaller steps with slight timing variance | Reads as continuous motion instead of mechanical jumps |
+| `Relaxed` | More steps and more pronounced easing | Smoothest motion; each move takes a little longer |
+
+> [!TIP]
+> This defaults to `Instant` so existing camera-turn and cast-aim calibrations are unaffected. `Brisk`/`Natural`/`Relaxed` are opt-in -- pick one if you want synthetic moves to read as smoother, more human-like motion; switch back to `Instant` if you want the fastest possible patrol/aim cycle, or are troubleshooting and want to rule out motion pacing as a variable.
+
 ## Linux (GNOME Wayland) Connection & Verification
 
 On Linux, MaaPetit uses pure vision recognition and standard desktop protocols (PipeWire / `libei` / `/dev/uinput`) with no memory reading or process injection. After platform filtering, **Connection Settings** exposes two Linux controllers:

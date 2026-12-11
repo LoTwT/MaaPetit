@@ -238,7 +238,7 @@ class TestAimMicroProbeAndCancelPull(unittest.TestCase):
         ])
         coastal = SimpleNamespace(detect_cast_reticle=lambda _f, **_kw: next(rets, None))
         with (
-            patch("maapetit.agent.navigation.controller.relative_camera", side_effect=lambda _c, dx, dy: moves.append((dx, dy)) or True),
+            patch("maapetit.agent.navigation.controller.relative_camera", side_effect=lambda _c, dx, dy, **_kw: moves.append((dx, dy)) or True),
             patch.object(fv_mod, "set_left_hold", return_value=True),
         ):
             res = cv_mod.aim_and_cast_reticle(
@@ -267,7 +267,7 @@ class TestAimMicroProbeAndCancelPull(unittest.TestCase):
             CastReticle("hit", 400, 360, 0.96, 0.96, 0, 120),
         ])
         with (
-            patch("maapetit.agent.navigation.controller.relative_camera", side_effect=lambda _c, dx, dy: swim_moves.append((dx, dy)) or True),
+            patch("maapetit.agent.navigation.controller.relative_camera", side_effect=lambda _c, dx, dy, **_kw: swim_moves.append((dx, dy)) or True),
             patch.object(fv_mod, "set_left_hold", return_value=True),
         ):
             res_swim = cv_mod.aim_and_cast_reticle(
@@ -295,7 +295,7 @@ class TestAimMicroProbeAndCancelPull(unittest.TestCase):
         ])
         coastal = SimpleNamespace(detect_cast_reticle=lambda _f, **_kw: next(rets, None))
         with (
-            patch("maapetit.agent.navigation.controller.relative_camera", side_effect=lambda _c, dx, dy: moves.append((dx, dy)) or True),
+            patch("maapetit.agent.navigation.controller.relative_camera", side_effect=lambda _c, dx, dy, **_kw: moves.append((dx, dy)) or True),
             patch.object(fv_mod, "set_left_hold", return_value=True),
         ):
             res = cv_mod.aim_and_cast_reticle(
@@ -366,7 +366,7 @@ class TestAimMicroProbeAndCancelPull(unittest.TestCase):
                 events = []
                 with (
                     patch("maapetit.agent.navigation.controller.relative_camera",
-                          side_effect=lambda _ctrl, dx, dy: events.append((dx, dy)) or True),
+                          side_effect=lambda _ctrl, dx, dy, **_kw: events.append((dx, dy)) or True),
                     patch.object(fv_mod, "set_left_hold", side_effect=lambda _a, held, **_kw: events.append(held)),
                     patch.object(cv_mod, "segment_open_ocean", return_value=np.ones((2, 2), dtype=np.uint8)),
                     patch.object(cv_mod, "detect_fish_shadows", side_effect=[fish, retry_fish]) as detect,
@@ -414,7 +414,7 @@ class TestAimMicroProbeAndCancelPull(unittest.TestCase):
                 events = []
                 with (
                     patch("maapetit.agent.navigation.controller.relative_camera",
-                          side_effect=lambda _ctrl, dx, dy: events.append((dx, dy)) or True),
+                          side_effect=lambda _ctrl, dx, dy, **_kw: events.append((dx, dy)) or True),
                     patch.object(fv_mod, "set_left_hold", side_effect=lambda _a, held, **_kw: events.append(held)),
                 ):
                     result = cv_mod.aim_and_cast_reticle(

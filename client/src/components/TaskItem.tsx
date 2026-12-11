@@ -1,4 +1,6 @@
 import { useAccountStateStore, periodCompleted, periodTaskLabel, crownTargetStars, crownProgress } from '@/stores/accountStateStore';
+import { summarizeRedeemCodes, useRedeemCodesStore } from '@/stores/redeemCodesStore';
+import { RedeemCodesPanel } from './RedeemCodesPanel';
 import { useState, useCallback, useMemo, useEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useSortable } from '@dnd-kit/sortable';
@@ -548,7 +550,51 @@ export function TaskItem({
   const periodLabel = progress
     ? `本期 ${progress.stars}/${progress.total} 星 · ${crownStatus}`
     : periodTaskLabel(task.taskName, completedPeriod, Boolean(task.enabled || task.runOnce));
+  const isRedeemTask = task.taskName === 'redeem_codes';
+  const redeemData = useRedeemCodesStore((s) => (isRedeemTask ? s.data : null));
+  const redeemInitialized = useRedeemCodesStore((s) => s.initialized);
+  const fetchRedeemState = useRedeemCodesStore((s) => s.fetchState);
+  useEffect(() => {
+    if (isRedeemTask && !redeemInitialized) {
+      void fetchRedeemState({ silent: true });
+    }
+  }, [isRedeemTask, redeemInitialized, fetchRedeemState]);
+  const redeemSummary = useMemo(
+    () => (isRedeemTask ? summarizeRedeemCodes(redeemData) : null),
+    [isRedeemTask, redeemData],
+  );
+  const redeemCustomCodesText = useMemo(() => {
+    if (!isRedeemTask) return '';
+    const opt = task.optionValues?.Redeem_Codes;
+    return opt?.type === 'input' ? String(opt.values?.codes ?? '') : '';
+  }, [isRedeemTask, task.optionValues]);
   const { t } = useTranslation();
+  const redeemBadge = useMemo(() => {
+    if (!isRedeemTask || !redeemSummary || redeemSummary.activeTotal === 0) return null;
+    const selectedAcc = redeemData?.accounts.find((a) => a.key === redeemData.selected_key);
+    const accName =
+      !selectedAcc || selectedAcc.key === 'default'
+        ? t('redeemCodes.defaultAccount')
+        : selectedAcc.label;
+    const done = redeemSummary.redeemed + redeemSummary.invalid;
+    const tooltip = t('redeemCodes.taskBadgeTooltip', {
+      account: accName,
+      done,
+      total: redeemSummary.activeTotal,
+    });
+    if (redeemSummary.available > 0) {
+      return {
+        label: t('redeemCodes.pendingBadge', { count: redeemSummary.available }),
+        pending: true,
+        tooltip,
+      };
+    }
+    return {
+      label: t('redeemCodes.allDoneBadge'),
+      pending: false,
+      tooltip,
+    };
+  }, [isRedeemTask, redeemSummary, redeemData, t]);
   const [isEditing, setIsEditing] = useState(false);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [editName, setEditName] = useState('');
@@ -1316,6 +1362,19 @@ export function TaskItem({
                     {accountError ? '状态读取失败' : periodLabel}
                   </span>
                 )}
+                {redeemBadge && (
+                  <span
+                    className={clsx(
+                      'shrink-0 text-[11px] rounded-md px-1.5 py-0.5 tabular-nums',
+                      redeemBadge.pending
+                        ? 'bg-accent/15 text-accent font-medium'
+                        : 'bg-bg-panel text-text-muted',
+                    )}
+                    title={redeemBadge.tooltip}
+                  >
+                    {redeemBadge.label}
+                  </span>
+                )}
               </div>
               {isIncompatible ? (
                 <span className="inline-flex items-center gap-1 text-[12px] text-warning truncate mt-0.5">
@@ -1661,6 +1720,19 @@ export function TaskItem({
                     {accountError ? '状态读取失败' : periodLabel}
                   </span>
                 )}
+                {redeemBadge && (
+                  <span
+                    className={clsx(
+                      'shrink-0 text-[11px] rounded-md px-1.5 py-0.5 tabular-nums',
+                      redeemBadge.pending
+                        ? 'bg-accent/15 text-accent font-medium'
+                        : 'bg-bg-panel text-text-muted',
+                    )}
+                    title={redeemBadge.tooltip}
+                  >
+                    {redeemBadge.label}
+                  </span>
+                )}
               </div>
               {isIncompatible ? (
                 <span className="inline-flex items-center gap-1 text-xs text-warning truncate">
@@ -1719,6 +1791,19 @@ export function TaskItem({
                   <span className="shrink-0 text-[11px] text-text-muted rounded-lg bg-bg-tertiary px-1.5 py-0.5"
                     title={accountError ? `账号状态读取失败：${accountError}` : completedPeriod ? "保留勾选，当前周期自动跳过；下个周期自动恢复。" : "执行前会再次读取账号状态。"}>
                     {accountError ? "状态读取失败" : periodLabel}
+                  </span>
+                )}
+                {redeemBadge && (
+                  <span
+                    className={clsx(
+                      'shrink-0 text-[11px] rounded-lg px-1.5 py-0.5 tabular-nums',
+                      redeemBadge.pending
+                        ? 'bg-accent/15 text-accent font-medium'
+                        : 'bg-bg-tertiary text-text-muted',
+                    )}
+                    title={redeemBadge.tooltip}
+                  >
+                    {redeemBadge.label}
                   </span>
                 )}
                 {task.customName && (
@@ -1880,6 +1965,13 @@ export function TaskItem({
                   disabled={!canEditOptions || isIncompatible}
                   currentControllerName={currentControllerName}
                   currentResourceName={currentResourceName}
+                />
+              )}
+              {isRedeemTask && (
+                <RedeemCodesPanel
+                  compact
+                  customCodesText={redeemCustomCodesText}
+                  disabled={!canEditOptions || isIncompatible}
                 />
               )}
             </div>
@@ -2223,6 +2315,17 @@ export function TaskDetailPanel({
               <p className="text-xs text-text-muted">{t('redesign.task.noOptions')}</p>
             </div>
           )
+        )}
+
+        {task.taskName === 'redeem_codes' && (
+          <RedeemCodesPanel
+            customCodesText={
+              task.optionValues?.Redeem_Codes?.type === 'input'
+                ? String(task.optionValues.Redeem_Codes.values?.codes ?? '')
+                : ''
+            }
+            disabled={!canEditOptions || isIncompatible}
+          />
         )}
       </div>
       <ConfirmDialog

@@ -701,6 +701,8 @@ pub async fn start_web_server(
         // 配置 & 接口
         .route("/interface", get(handle_get_interface))
         .route("/account-state", get(handle_get_account_state))
+        .route("/redeem-codes", get(handle_get_redeem_codes_state))
+        .route("/redeem-codes/status", post(handle_set_redeem_code_status))
         .route("/fishing-stats", get(handle_get_fishing_stats))
         .route("/fishing-stats/clear", post(handle_clear_fishing_stats))
         .route(
@@ -1771,6 +1773,46 @@ async fn handle_get_account_state() -> Result<Json<serde_json::Value>, (StatusCo
         .await
         .map(Json)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
+}
+
+#[derive(serde::Deserialize)]
+struct RedeemCodesQuery {
+    #[serde(rename = "accountKey")]
+    account_key: Option<String>,
+    #[serde(rename = "forceRefresh")]
+    force_refresh: Option<bool>,
+}
+
+#[derive(serde::Deserialize)]
+struct RedeemCodeStatusPayload {
+    #[serde(rename = "accountKey")]
+    account_key: Option<String>,
+    code: String,
+    redeemed: bool,
+}
+
+async fn handle_get_redeem_codes_state(
+    Query(query): Query<RedeemCodesQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    crate::commands::redeem_codes::get_redeem_codes_state(query.account_key, query.force_refresh)
+        .await
+        .map(Json)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
+}
+
+async fn handle_set_redeem_code_status(
+    State(state): State<WebState>,
+    Json(payload): Json<RedeemCodeStatusPayload>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    crate::commands::redeem_codes::set_redeem_code_status(
+        state.app_handle,
+        payload.account_key,
+        payload.code,
+        payload.redeemed,
+    )
+    .await
+    .map(Json)
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))
 }
 
 #[derive(serde::Deserialize)]

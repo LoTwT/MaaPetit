@@ -17,7 +17,7 @@ MaaPetit 采用 MaaFramework ProjectInterface v2 规范（`interface_version: 2`
 | 路径 | 包含顶层键 | 职责说明 |
 | --- | --- | --- |
 | `options/GameKeys.json` | `global_option`, `setting`, `option` | 游戏内手机、地图、背包、交互、对话推进键位，以及自动对话分支策略 |
-| `options/Runtime.json` | `global_option`, `setting`, `option` | 游戏窗口失焦行为（`FocusLostBehavior`）与画面比例配置（`GameDisplayProfile`） |
+| `options/Runtime.json` | `global_option`, `setting`, `option` | 游戏窗口失焦行为（`FocusLostBehavior`）、画面比例配置（`GameDisplayProfile`）与鼠标/镜头移动风格（`MouseMotionSpeed`） |
 | `tasks/StartGame.json` | `pretask`, `option` | 队列前置预任务 `start_game`（启动官方启动器并进入主界面） |
 | `tasks/Routine.json` | `option`, `task` | 飞件箱、活动中心、足迹手册、万象收藏、星空街市交游、自动寻路、兑换码共 7 项日常任务 |
 | `tasks/Fishing.json` | `option`, `task` | 定点钓鱼、海岸巡逻钓鱼、星空街市绕桥钓鱼，以及开发任务 `coastal_patrol_test` 与 `inspect_daily_ui` |
@@ -169,17 +169,18 @@ MaaPetit 在 `interface.json` 中声明 1 个 Windows 控制器与 2 个 Linux �
 | 设置组 `setting.name` | 中文名称 | 默认展开 | 包含的 `global_option` 键 |
 | --- | --- | --- | --- |
 | `game_keys` | 游戏键位与对话辅助 | `true` | `GameKey_Skip`, `AssistDialogueChoice`, `AssistDialogueChoiceSkipNpc`, `AssistDialogueChoiceBlacklist` |
-| `runtime_behavior` | 运行行为 | `true` | `FocusLostBehavior`, `GameDisplayProfile` |
+| `runtime_behavior` | 运行行为 | `true` | `FocusLostBehavior`, `GameDisplayProfile`, `MouseMotionSpeed` |
 | `pickup_assist` | 自动拾取过滤 | `false` | `AssistPickupAllowPick`, `AssistPickupAllowHarvest`, `AssistPickupAllowSnowball`, `AssistPickupAllowOpen`, `AssistPickupWhitelist`, `AssistPickupBlacklist` |
 
 ### 全量选项参考表（共 67 项）
 
-#### 1. 全局运行、游戏键位与对话辅助（10 项）
+#### 1. 全局运行、游戏键位与对话辅助（11 项）
 
 | 选项键名 | 中文标签 | 类型 | 默认值 | 可选 `cases` 或 `inputs` 字段（含校验规则） |
 | --- | --- | --- | --- | --- |
 | `FocusLostBehavior` | 游戏离开前台时 | `select` | `"Pause"` | `Pause`（暂停等待）、`Return`（自动切回）、`Background`（后台继续） |
 | `GameDisplayProfile` | 游戏画面配置 | `select` | `"Windowed16x9"` | `Windowed16x9`（16:9 窗口模式）、`Fullscreen16x10`（16:10 全屏模式） |
+| `MouseMotionSpeed` | 鼠标/镜头移动风格 | `select` | `"Instant"` | `Instant`（瞬时，默认，原始速度不做平滑）、`Brisk`（轻快）、`Natural`（自然）、`Relaxed`（舒缓） |
 | `GameKey_Skip` | 自动对话推进键 | `select` | `"f"` | `f`, `space`, `mouse_left`（对应 `MouseLeft`） |
 | `GameKey_Phone` | 手机键 | `select` | `"esc"` | `esc`, `tab`, `p`, `f1` |
 | `GameKey_Map` | 地图键 | `select` | `"m"` | `m`, `tab`, `g` |

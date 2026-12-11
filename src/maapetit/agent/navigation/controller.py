@@ -6,9 +6,10 @@ import ctypes
 from ctypes import wintypes
 import logging
 import os
+import random
 import re
 import time as wall_time
-from typing import Protocol
+from typing import Protocol, TypedDict
 from maapetit.agent.task_control import task_time as time
 
 from .models import GameWindowClosed, NavigationError
@@ -1592,30 +1593,161 @@ class Win32ForegroundInput(ForegroundInput):
         return send_mouse(self.user32, 0x0001, dx=dx, dy=dy)
 
 
-def relative_camera(controller: ControllerProtocol, dx: int, dy: int) -> bool:
+_HUMANIZE_ENV_VAR = "MAAPETIT_HUMANIZE_MOUSE"
+_DEFAULT_MOUSE_MOTION_SPEED = "instant"
+
+# Named motion presets driven by the `MouseMotionSpeed` global option
+# (options/Runtime.json -> MaaPetit_MouseMotion, read live via
+# `ForegroundSession.mouse_motion_speed`). `None` means "no sub-stepping at
+# all" -- the exact single-shot behavior this project shipped with before
+# humanized motion existed, i.e. the speed a user picks "Instant" for.
+class _MotionProfile(TypedDict):
+    min_dist: float
+    max_steps: int
+    step_span: float
+    interval: float
+    jitter: float
+    pixel_jitter: int
+
+
+_MOUSE_MOTION_PRESETS: dict[str, _MotionProfile | None] = {
+    "instant": None,
+    "brisk": {
+        "min_dist": 9.0, "max_steps": 10, "step_span": 24.0,
+        "interval": 0.006, "jitter": 0.003, "pixel_jitter": 1,
+    },
+    "natural": {
+        "min_dist": 9.0, "max_steps": 16, "step_span": 16.0,
+        "interval": 0.009, "jitter": 0.004, "pixel_jitter": 1,
+    },
+    "relaxed": {
+        "min_dist": 7.0, "max_steps": 22, "step_span": 11.0,
+        "interval": 0.013, "jitter": 0.006, "pixel_jitter": 1,
+    },
+}
+# "0"/"1" kept for backwards compatibility with the original on/off env toggle.
+_ENV_SPEED_ALIASES = {"0": "instant", "1": "natural"}
+
+
+def _ease_in_out(u: float) -> float:
+    """Smoothstep: zero velocity at both ends, like a hand accelerating into and settling out of a motion."""
+    return u * u * (3.0 - 2.0 * u)
+
+
+def _resolve_motion_profile(explicit: bool | str | None, session: object | None) -> _MotionProfile | None:
+    """Resolve the active named speed to its step-profile (or None for "instant"/no sub-stepping).
+
+    Precedence: an explicit per-call override (bool or preset name) > the
+    `MAAPETIT_HUMANIZE_MOUSE` env var (debug/test escape hatch) > the
+    `MouseMotionSpeed` global-option value cached on the active session > "instant" (off).
+    """
+    if isinstance(explicit, bool):
+        speed = "natural" if explicit else "instant"
+    elif isinstance(explicit, str):
+        speed = explicit.strip().lower()
+    else:
+        raw = os.environ.get(_HUMANIZE_ENV_VAR)
+        env_speed = _ENV_SPEED_ALIASES.get(raw, raw.strip().lower() if raw else None) if raw is not None else None
+        if env_speed is not None:
+            speed = env_speed
+        elif session is not None:
+            speed = str(getattr(session, "mouse_motion_speed", _DEFAULT_MOUSE_MOTION_SPEED))
+        else:
+            speed = _DEFAULT_MOUSE_MOTION_SPEED
+    return _MOUSE_MOTION_PRESETS.get(speed, _MOUSE_MOTION_PRESETS[_DEFAULT_MOUSE_MOTION_SPEED])
+
+
+def _humanized_motion_steps(dx: int, dy: int, profile: _MotionProfile) -> Generator[tuple[int, int, float]]:
+    """Split one requested relative-move delta into an eased burst of smaller sub-moves.
+
+    Sub-step sums always reconcile to exactly (dx, dy) on the final step regardless of
+    rounding/jitter drift, so callers' closed-loop math (which assumes the full delta lands)
+    is unaffected -- only the path/timing used to get there changes.
+    """
+    dist = (dx * dx + dy * dy) ** 0.5
+    if dist < profile["min_dist"]:
+        yield dx, dy, 0.0
+        return
+    steps = max(3, min(profile["max_steps"], round(dist / profile["step_span"])))
+    pixel_jitter = profile["pixel_jitter"]
+    interval, jitter = profile["interval"], profile["jitter"]
+    sent_x = sent_y = 0
+    for i in range(1, steps + 1):
+        if i == steps:
+            step_dx = dx - sent_x
+            step_dy = dy - sent_y
+        else:
+            u = i / steps
+            frac = _ease_in_out(u)
+            step_dx = round(dx * frac) - sent_x
+            step_dy = round(dy * frac) - sent_y
+            if pixel_jitter and abs(step_dx) >= 2:
+                step_dx += random.choice((-pixel_jitter, 0, 0, pixel_jitter))
+            if pixel_jitter and abs(step_dy) >= 2:
+                step_dy += random.choice((-pixel_jitter, 0, 0, pixel_jitter))
+        sent_x += step_dx
+        sent_y += step_dy
+        delay = 0.0
+        if i < steps:
+            delay = max(0.0, interval + random.uniform(-jitter, jitter))
+        yield int(step_dx), int(step_dy), delay
+
+
+def _send_relative_move_once(controller: ControllerProtocol, adapter: ForegroundInput, dx: int, dy: int) -> bool:
+    """Send one physical relative-move delta, confining the OS cursor only for this single call."""
+    if dx == 0 and dy == 0:
+        return True
+    with adapter._confined_cursor_to_game(dx=dx, dy=dy):
+        if controller.post_relative_move(dx, dy).wait().succeeded:
+            return True
+        if not adapter.foreground():
+            return False
+        return adapter._relative_move_fallback(dx, dy)
+
+
+def relative_camera(controller: ControllerProtocol, dx: int, dy: int, *, humanize: bool | str | None = None) -> bool:
     """Prefer native Maa relative motion; bounded fallback for older Seize builds.
 
     This is part of the application, not a computer-use testing workaround.
     No background or arbitrary-window injection is supported.
+
+    By default (`humanize=None`), the active `MouseMotionSpeed` setting (see
+    options/Runtime.json; off/"Instant" unless the user opts in) decides pacing:
+    when enabled, moves larger than a few pixels are delivered as a short eased
+    burst of smaller sub-moves with timing/magnitude jitter instead of one single
+    teleport-like delta, so camera turns and aim corrections read as continuous
+    motion rather than discrete mechanical ticks. "Instant" (the default, or
+    passing `humanize=False`) keeps the original single-shot behavior and speed.
     """
     if (type(dx) is not int or type(dy) is not int
             or abs(dx) > MAX_CAMERA_PIXELS or abs(dy) > 300):
         return False
     adapter = ForegroundInput(controller, lambda: False)
     from maapetit.agent.task_control import active_session
-    if active_session() is not None:
+    session = active_session()
+    if session is not None:
         adapter.check()
     if not adapter.foreground():
         return False
-    with adapter._confined_cursor_to_game(dx=dx, dy=dy):
-        if controller.post_relative_move(dx, dy).wait().succeeded:
-            return True
-    if active_session() is not None:
-        adapter.check()
-    if not adapter.foreground():
-        return False
-    with adapter._confined_cursor_to_game(dx=dx, dy=dy):
-        return adapter._relative_move_fallback(dx, dy)
+    profile = _resolve_motion_profile(humanize, session)
+    if profile is None:
+        return _send_relative_move_once(controller, adapter, dx, dy)
+    generation = session.generation if session is not None else None
+    for step_dx, step_dy, delay_s in _humanized_motion_steps(dx, dy, profile):
+        if session is not None:
+            adapter.check()
+            if session.generation != generation:
+                # A pause/focus-lost recovery cycle landed mid-gesture: the precomputed
+                # sub-steps no longer reflect a continuous motion, so stop rather than
+                # dump the remaining stale delta onto whatever the camera is now at.
+                return False
+        if not adapter.foreground():
+            return False
+        if not _send_relative_move_once(controller, adapter, step_dx, step_dy):
+            return False
+        if delay_s > 0:
+            time.sleep(delay_s)
+    return True
 
 
 def swipe_controller(

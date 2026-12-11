@@ -287,8 +287,10 @@ export type ExternalNotificationConfig =
 // 外部通知投递条件
 export interface ExternalNotificationDeliverySettings {
   enable: boolean; // 总开关
-  sendWhenComplete: boolean; // 全部任务成功时发送
+  sendWhenComplete: boolean; // 运行结束且未记录失败证据时发送
   sendWhenError: boolean; // 有任务失败时发送
+  detailLevel: 'compact' | 'detailed';
+  includeFishingStats: boolean;
 }
 
 // 外部通知设置
@@ -298,7 +300,13 @@ export interface ExternalNotificationSettings {
 }
 
 export const defaultExternalNotificationSettings: ExternalNotificationSettings = {
-  delivery: { enable: false, sendWhenComplete: true, sendWhenError: true },
+  delivery: {
+    enable: false,
+    sendWhenComplete: true,
+    sendWhenError: true,
+    detailLevel: 'detailed',
+    includeFishingStats: true,
+  },
   configs: [],
 };
 

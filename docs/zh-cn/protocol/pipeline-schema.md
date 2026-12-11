@@ -4,7 +4,7 @@ MaaPetit 的流水线文件与推理模型存放在 `resource/` 目录下。与�
 
 ## Pipeline 目录组织
 
-`resource/pipeline/` 共包含 5 个 JSON 文件（合计 61 个节点），MaaFramework 加载 `default` 资源集时会将它们合并到同一节点命名空间：
+`resource/pipeline/` 共包含 5 个 JSON 文件（合计 62 个节点），MaaFramework 加载 `default` 资源集时会将它们合并到同一节点命名空间：
 
 | 文件路径 | 节点数 | 关键节点示例 | 职责说明 |
 | --- | --- | --- | --- |
@@ -12,7 +12,7 @@ MaaPetit 的流水线文件与推理模型存放在 `resource/` 目录下。与�
 | `resource/pipeline/exploration.json` | 14 | `MaaPetit_Exploration`, `MaaPetit_Assist_Dialogue`, `MaaPetit_Assist_DialogueChoice`, `MaaPetit_Assist_Pickup`, `MaaPetit_Assist_PickupFilter` | 常驻辅助主循环入口节点，以及 11 项辅助开关和过滤参数的载体节点 |
 | `resource/pipeline/start_game.json` | 14 | `MaaPetit_StartGame`, `MaaPetit_StartGame_Enter`, `MaaPetit_StartGame_UpdateConfirm`, `MaaPetit_StartGame_Login` | 预任务启动器拉起、热更新弹窗确认（`And` / `Or` 组合识别）、登录点击与主界面就绪检测 |
 | `resource/pipeline/game_keys.json` | 7 | `MaaPetit_Key_Phone`, `MaaPetit_Key_Map`, `MaaPetit_Key_Backpack`, `MaaPetit_Key_Menu`, `MaaPetit_Key_Interact`, `MaaPetit_Key_Jump`, `MaaPetit_Key_Skip` | 逻辑按键动作节点，默认绑定 `PressConfiguredKeyAction`，接收全局键位选项的覆盖参数 |
-| `resource/pipeline/runtime_options.json` | 2 | `MaaPetit_FocusLost`, `MaaPetit_DisplayProfile` | 窗口失焦行为与画面比例配置载体节点，由 `agent/task_control.py` 和 `agent/game_view.py` 在运行期读取 |
+| `resource/pipeline/runtime_options.json` | 3 | `MaaPetit_FocusLost`, `MaaPetit_DisplayProfile`, `MaaPetit_MouseMotion` | 窗口失焦行为、画面比例配置与鼠标/镜头移动风格载体节点，由 `agent/task_control.py`、`agent/game_view.py` 和 `agent/navigation/controller.py` 在运行期读取 |
 
 ## 节点编写与坐标约定
 
@@ -95,7 +95,7 @@ MaaPetit 注册了 1 个自定义识别器 `maapetit.ui_template`（位于 `agen
 | `resource/model/ocr/det.onnx` | `9,893,172` | PP-OCRv6 small 文本区域检测 | MaaFramework 内置 OCR 引擎 |
 | `resource/model/ocr/rec.onnx` | `21,146,753` | PP-OCRv6 small 中英文本行识别 | MaaFramework 内置 OCR 引擎 |
 | `resource/model/ocr/keys.txt` | `93,655` | PP-OCRv6 识别字符表 | MaaFramework 内置 OCR 引擎 |
-| `resource/model/fish/fish_det.onnx` | `12,706,984` | 钓鱼水面鱼影定位与形态检测 | `agent/ort_ctypes.py` 直调 `onnxruntime_maa.dll`（缺失时回退 `cv2.dnn`） |
+| `resource/model/fish/fish_det.onnx` | `12,706,983` | 钓鱼水面鱼影定位与形态检测 | `agent/ort_ctypes.py` 直调 `onnxruntime_maa.dll`（缺失时回退 `cv2.dnn`） |
 | `resource/model/coastal/coastal_seg.onnx` | `7,650,710` | 海岸巡逻水岸线、沙滩与障碍物语义分割 | `agent/coastal_ai.py` 通过 `ort_ctypes.py` 推理 |
 | `resource/model/coastal/reticle_cls.onnx` | `224,536` | 海岸抛竿水花/准星状态二分类 | `agent/coastal_ai.py` 通过 `ort_ctypes.py` 推理 |
 

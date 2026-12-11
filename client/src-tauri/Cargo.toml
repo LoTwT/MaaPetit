@@ -1,6 +1,6 @@
 [package]
 name = "mxu"
-version = "2.7.1-maapetit.23"
+version = "2.7.1-maapetit.24"
 description = "MaaPetit desktop client for Petit Planet automation, based on MXU"
 authors = ["MaaPetit contributors"]
 edition = "2021"

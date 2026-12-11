@@ -486,7 +486,7 @@ export function FirstRunSetup() {
                     <span className="text-text-secondary font-medium tabular-nums">
                       {t(
                         'firstRun.qqGroup',
-                        '官方 QQ 群：1131051992（已满） / 1139251633 / 1129074063',
+                        '官方 QQ 群：1131051992 / 1139251633 / 1129074063',
                       )}
                     </span>
                   </div>

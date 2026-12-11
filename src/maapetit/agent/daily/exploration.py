@@ -2995,7 +2995,14 @@ class Exploration(Runtime):
                                         detail=True,
                                     )
                                 else:
-                                    enc_stalled_sig = body_sig
+                                    post_frame = self._capture_assist()
+                                    enc_stalled_sig = (
+                                        self._collection_vision.header_signature(
+                                            post_frame, claim_helpers.BADGE_SCAN_ROI
+                                        )
+                                        if post_frame is not None
+                                        else body_sig
+                                    )
                     schedule.checked("encyclopedia", wall_time.monotonic(), acted=enc_acted)
             return True
 

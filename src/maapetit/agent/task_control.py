@@ -19,6 +19,9 @@ from maapetit.agent.message_log import write_message
 from maapetit.agent.diagnostics import FailureEvidence
 from maapetit.agent.performance import count
 
+_MOUSE_MOTION_SPEEDS = {"instant", "brisk", "natural", "relaxed"}
+_DEFAULT_MOUSE_MOTION_SPEED = "instant"
+
 if TYPE_CHECKING:
     from maapetit.agent.navigation.controller import ForegroundInput
 
@@ -105,6 +108,7 @@ class ForegroundSession:
     def __init__(self, context):
         self.context = context
         self.display_profile = display_profile(context)
+        self.mouse_motion_speed = self._resolve_mouse_motion_speed()
         self._controller = None
         self.adapter = None
         self.inputs = WeakSet()
@@ -293,6 +297,17 @@ class ForegroundSession:
 
     def background_mode(self):
         return self._focus_lost_mode() == "background"
+
+    def _resolve_mouse_motion_speed(self):
+        """`MouseMotionSpeed` global-option value, cached once (like `display_profile`) so
+        `navigation.controller.relative_camera()` does not re-query/parse it on every call."""
+        try:
+            speed = str(node_action_params(self.context, "MaaPetit_MouseMotion").get("speed")
+                        or _DEFAULT_MOUSE_MOTION_SPEED).strip().lower()
+            return speed if speed in _MOUSE_MOTION_SPEEDS else _DEFAULT_MOUSE_MOTION_SPEED
+        except Exception:
+            traceback.print_exc()
+            return _DEFAULT_MOUSE_MOTION_SPEED
 
     def window_closed(self):
         """Stop the queue: every task after a closed game could only fail too.

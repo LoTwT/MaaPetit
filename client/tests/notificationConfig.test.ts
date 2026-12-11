@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import type { AppSettings, ExternalNotificationSettings } from '@/types/config';
+import { defaultExternalNotificationSettings, type AppSettings, type ExternalNotificationSettings } from '@/types/config';
+import { sanitizeCredentialBackup } from '@/services/configService';
 import {
   loadExternalNotificationSettings,
   serializeExternalNotificationSettings,
@@ -13,6 +14,18 @@ describe('external notification config migration and normalization', () => {
     expect(s.configs).toHaveLength(1);
     expect(s.configs[0].type).toBe('legacyWebhook');
     expect(s.delivery.enable).toBe(true);
+  });
+
+  it('preserves effective presentation defaults on legacy migration and restores saved preferences', () => {
+    const legacy = loadExternalNotificationSettings({ runResultWebhook: 'https://hook.example/secret={content}' });
+    expect(legacy.delivery).toEqual({ ...defaultExternalNotificationSettings.delivery, enable: true });
+    const delivery = { ...legacy.delivery, detailLevel: 'compact' as const, includeFishingStats: false };
+    const saved = serializeExternalNotificationSettings({ delivery, configs: legacy.configs }, 'project');
+    const previous = { ...saved, delivery: { ...saved.delivery, includeConfigName: false } };
+    const backup = sanitizeCredentialBackup(JSON.stringify({ settings: { externalNotification: previous } }));
+    expect(backup).not.toContain('https://hook.example');
+    expect(loadExternalNotificationSettings(JSON.parse(backup!).settings, 'project'))
+      .toEqual({ delivery, configs: legacy.configs });
   });
 
   it('defaults to disabled with empty configs when no settings exist', () => {

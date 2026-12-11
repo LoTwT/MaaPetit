@@ -539,7 +539,7 @@ class TestGoldFishTargetFiltering(unittest.TestCase):
         adapter = SimpleNamespace(check=lambda: None)
 
         moves: list[tuple[int, int]] = []
-        with patch.object(cf_mod, "relative_camera", side_effect=lambda _c, dx, dy: (moves.append((dx, dy)), True)[1]):
+        with patch.object(cf_mod, "relative_camera", side_effect=lambda _c, dx, dy, **_kw: (moves.append((dx, dy)), True)[1]):
             # gold_only: frame1 has gold, both frame2 & transient retry frame2b only have ordinary fish -> reject & restore yaw.
             with patch.object(cf_mod, "detect_fish_shadows", side_effect=[[g1], [n1], [n1]]):
                 fish, yaw = action._verify_fish_multi_angle(rt, adapter, "left", g1, target_quality="gold_only", tracker=cf_mod.CoastalAdaptiveTracker())
@@ -603,7 +603,7 @@ class TestGoldFishTargetFiltering(unittest.TestCase):
         moves: list[tuple[int, int]] = []
 
         with (
-            patch("maapetit.agent.navigation.controller.relative_camera", side_effect=lambda _c, dx, dy: (moves.append((dx, dy)), True)[1]),
+            patch("maapetit.agent.navigation.controller.relative_camera", side_effect=lambda _c, dx, dy, **_kw: (moves.append((dx, dy)), True)[1]),
             patch.object(fv_mod, "set_left_hold", return_value=True),
             patch.object(cv_mod, "segment_open_ocean", return_value=np.ones((720, 1280), dtype=np.uint8) * 255),
             patch.object(cv_mod, "detect_fish_shadows", side_effect=lambda _f, **kw: next(fish_seq, [gold_target])),
@@ -624,6 +624,102 @@ class TestGoldFishTargetFiltering(unittest.TestCase):
         self.assertEqual(len(moves), 2)
         self.assertLess(moves[0][0], 0)
         self.assertLess(moves[1][0], 0)
+
+    def test_aim_reanchors_after_large_camera_shift_from_corner_to_center(self) -> None:
+        pre_aim_corner = _fish(1043, 522, dist=416, is_gold=False, source="ai_fish")
+        shifted_center = _fish(760, 380, dist=126, is_gold=False, source="ai_fish")
+
+        ret_seq = iter([
+            CastReticle("miss", 820, 420, 0.9, 0.4, 8, 80),
+            CastReticle("miss", 910, 470, 0.9, 0.4, 8, 80),
+            CastReticle("hit", 765, 382, 0.95, 0.95, 0, 120),
+        ])
+        coastal = SimpleNamespace(detect_cast_reticle=lambda _f, **_kw: next(ret_seq, None))
+        rt = SimpleNamespace(
+            stopped=False,
+            controller=object(),
+            capture_vertical_scale=1.0,
+            capture=lambda: np.zeros((720, 1280, 3), dtype=np.uint8),
+            sleep=lambda _s: None,
+            find_text=lambda *a, **kw: None,
+            log=lambda *a, **kw: None,
+        )
+        adapter = SimpleNamespace(release=lambda: None, check=lambda: None)
+        fvision = SimpleNamespace(tool_tab_ready=False, rod_action_ready=False)
+        moves: list[tuple[int, int]] = []
+
+        with (
+            patch("maapetit.agent.navigation.controller.relative_camera", side_effect=lambda _c, dx, dy, **_kw: (moves.append((dx, dy)), True)[1]),
+            patch.object(fv_mod, "set_left_hold", return_value=True),
+            patch.object(cv_mod, "segment_open_ocean", return_value=np.ones((720, 1280), dtype=np.uint8) * 255),
+            patch.object(cv_mod, "detect_fish_shadows", return_value=[shifted_center]),
+        ):
+            res = cv_mod.aim_and_cast_reticle(
+                rt,
+                adapter,
+                coastal,
+                fvision,
+                mode="strict",
+                initial_target=pre_aim_corner,
+                ocean_side="right",
+                target_quality="all",
+            )
+
+        self.assertEqual(res.status, "hit_cast")
+        self.assertEqual(res.drop_xy, (765, 382))
+        self.assertGreaterEqual(len(moves), 2)
+        # Frame 1 still steps toward stale bottom-right; Frame 2 re-anchors onto (760, 380) and reverses left/up.
+        self.assertGreater(moves[0][0], 0)
+        self.assertGreater(moves[0][1], 0)
+        self.assertLess(moves[1][0], 0)
+        self.assertLess(moves[1][1], 0)
+
+    def test_aim_camera_shift_reanchor_never_switches_gold_target_to_ordinary_fish(self) -> None:
+        pre_aim_gold = _fish(1043, 522, dist=416, is_gold=True, source="ai_gold")
+        shifted_ordinary = _fish(760, 380, dist=126, is_gold=False, source="ai_fish")
+
+        ret_seq = iter([
+            CastReticle("miss", 900, 470, 0.9, 0.4, 8, 80),
+            CastReticle("miss", 900, 470, 0.9, 0.4, 8, 80),
+            CastReticle("miss", 900, 470, 0.9, 0.4, 8, 80),
+            CastReticle("miss", 900, 470, 0.9, 0.4, 8, 80),
+            CastReticle("red", 500, 420, 0.2, 0.6, 0, 500),
+        ])
+        coastal = SimpleNamespace(detect_cast_reticle=lambda _f, **_kw: next(ret_seq, None))
+        rt = SimpleNamespace(
+            stopped=False,
+            controller=object(),
+            capture_vertical_scale=1.0,
+            capture=lambda: np.zeros((720, 1280, 3), dtype=np.uint8),
+            sleep=lambda _s: None,
+            find_text=lambda *a, **kw: None,
+            log=lambda *a, **kw: None,
+        )
+        adapter = SimpleNamespace(release=lambda: None, check=lambda: None)
+        fvision = SimpleNamespace(tool_tab_ready=False, rod_action_ready=False)
+        moves: list[tuple[int, int]] = []
+
+        with (
+            patch("maapetit.agent.navigation.controller.relative_camera", side_effect=lambda _c, dx, dy, **_kw: (moves.append((dx, dy)), True)[1]),
+            patch.object(fv_mod, "set_left_hold", return_value=True),
+            patch.object(cv_mod, "segment_open_ocean", return_value=np.ones((720, 1280), dtype=np.uint8) * 255),
+            patch.object(cv_mod, "detect_fish_shadows", return_value=[shifted_ordinary]),
+        ):
+            res = cv_mod.aim_and_cast_reticle(
+                rt,
+                adapter,
+                coastal,
+                fvision,
+                mode="strict",
+                initial_target=pre_aim_gold,
+                ocean_side="right",
+                target_quality="gold_only",
+            )
+
+        self.assertEqual(res.status, "cancelled")
+        self.assertEqual(res.cancel_reason, "out_of_range")
+        # Never steered left/up toward the shifted ordinary fish before cancelling.
+        self.assertTrue(all(dx > 0 for dx, _ in moves[:3]))
 
     def test_glowing_blue_surf_band_excluded_from_ocean_and_fish_detection(self) -> None:
         if not hasattr(cv_mod.cv2, "cvtColor"):
@@ -1085,7 +1181,7 @@ class TestFishingPerformanceAndReliability(unittest.TestCase):
         moves: list[tuple[int, int]] = []
 
         with (
-            patch("maapetit.agent.navigation.controller.relative_camera", side_effect=lambda _c, dx, dy: (moves.append((dx, dy)), True)[1]),
+            patch("maapetit.agent.navigation.controller.relative_camera", side_effect=lambda _c, dx, dy, **_kw: (moves.append((dx, dy)), True)[1]),
             patch.object(fv_mod, "set_left_hold", return_value=True),
         ):
             res = cv_mod.aim_and_cast_reticle(
@@ -1434,7 +1530,7 @@ class TestFishingPerformanceAndReliability(unittest.TestCase):
             return [_fish(480, 340, dist=180)]
 
         with (
-            patch("maapetit.agent.navigation.controller.relative_camera", side_effect=lambda _c, dx, dy: (moves.append((dx, dy)), True)[1]),
+            patch("maapetit.agent.navigation.controller.relative_camera", side_effect=lambda _c, dx, dy, **_kw: (moves.append((dx, dy)), True)[1]),
             patch("maapetit.agent.task_control.task_time.monotonic", side_effect=lambda: fake_clock[0]),
             patch.object(fv_mod, "set_left_hold", return_value=True),
             patch.object(cv_mod, "segment_open_ocean", return_value=oc),
@@ -1693,7 +1789,7 @@ class TestBazaarCompetitionAvoidance(unittest.TestCase):
         holds: list[bool] = []
 
         with (
-            patch("maapetit.agent.navigation.controller.relative_camera", side_effect=lambda _c, dx, dy: (moves.append((dx, dy)), True)[1]),
+            patch("maapetit.agent.navigation.controller.relative_camera", side_effect=lambda _c, dx, dy, **_kw: (moves.append((dx, dy)), True)[1]),
             patch.object(fv_mod, "set_left_hold", side_effect=lambda _a, h, **_kw: (holds.append(h), True)[1]),
         ):
             res = cv_mod.aim_and_cast_reticle(
@@ -1908,7 +2004,7 @@ class TestCoastalEndRecoveryAndNavigation(unittest.TestCase):
         ])
 
         with (
-            patch.object(cf_mod, "relative_camera", side_effect=lambda _c, dx, dy: (yaw_moves.append(dx) if dy == 0 else None, True)[1]),
+            patch.object(cf_mod, "relative_camera", side_effect=lambda _c, dx, dy, **_kw: (yaw_moves.append(dx) if dy == 0 else None, True)[1]),
             patch.object(cf_mod, "segment_open_ocean", return_value=np.zeros((720, 1280), dtype=np.uint8)),
             patch.object(cf_mod, "analyze_coastline", side_effect=lambda *a, **kw: next(states)),
         ):
@@ -1971,7 +2067,7 @@ class TestCoastalEndRecoveryAndNavigation(unittest.TestCase):
             return cv_mod.CoastlineState(0.35, 500.0, 500.0, err, True, front_ocean_ratio=0.35, inland_ocean_ratio=0.22)
 
         with (
-            patch.object(cf_mod, "relative_camera", side_effect=lambda _c, dx, dy: (yaw_moves.append(dx) if dy == 0 else None, True)[1]),
+            patch.object(cf_mod, "relative_camera", side_effect=lambda _c, dx, dy, **_kw: (yaw_moves.append(dx) if dy == 0 else None, True)[1]),
             patch.object(cf_mod, "segment_open_ocean", return_value=np.zeros((720, 1280), dtype=np.uint8)),
             patch.object(cf_mod, "analyze_coastline", side_effect=_fake_analyze),
         ):
@@ -1985,7 +2081,7 @@ class TestCoastalEndRecoveryAndNavigation(unittest.TestCase):
         yaw_moves.clear()
         ok_state = cv_mod.CoastlineState(0.35, 780.0, 780.0, 0.0, True, front_ocean_ratio=0.15, inland_ocean_ratio=0.02)
         with (
-            patch.object(cf_mod, "relative_camera", side_effect=lambda _c, dx, dy: (yaw_moves.append(dx) if dy == 0 else None, True)[1]),
+            patch.object(cf_mod, "relative_camera", side_effect=lambda _c, dx, dy, **_kw: (yaw_moves.append(dx) if dy == 0 else None, True)[1]),
             patch.object(cf_mod, "segment_open_ocean", return_value=np.zeros((720, 1280), dtype=np.uint8)),
             patch.object(cf_mod, "analyze_coastline", return_value=ok_state),
         ):
@@ -2216,7 +2312,7 @@ class TestCoastalEndRecoveryAndNavigation(unittest.TestCase):
             with (
                 patch.object(cv_mod, "segment_open_ocean", return_value=oc),
                 patch.object(cv_mod, "detect_fish_shadows", side_effect=fish_frames),
-                patch.object(nav_ctrl, "relative_camera", side_effect=lambda _c, dx, dy: (moves.append((dx, dy)), True)[1]),
+                patch.object(nav_ctrl, "relative_camera", side_effect=lambda _c, dx, dy, **_kw: (moves.append((dx, dy)), True)[1]),
                 patch.object(fv_mod, "set_left_hold", return_value=True),
                 patch.object(tc_mod.task_time, "monotonic", side_effect=lambda: t_val["now"]),
             ):
@@ -2869,7 +2965,7 @@ class TestCoastalInlandEdgeNudge(unittest.TestCase):
 
             with (
                 patch.object(action, "_walk_guarded", side_effect=_fake_walk),
-                patch.object(cf_mod, "relative_camera", side_effect=lambda _c, dx, dy: yaws.append((dx, dy))),
+                patch.object(cf_mod, "relative_camera", side_effect=lambda _c, dx, dy, **_kw: yaws.append((dx, dy))),
                 patch.object(cf_mod, "segment_coastal_scene", return_value=(empty_m, empty_m)),
                 patch.object(cf_mod, "extend_ocean_with_surf", return_value=empty_m),
                 patch.object(cf_mod, "analyze_coastline", return_value=SimpleNamespace(ocean_ratio=0.30, steer_err_x=0.0)),
@@ -2910,7 +3006,7 @@ class TestCoastalInlandEdgeNudge(unittest.TestCase):
 
             with (
                 patch.object(action, "_walk_guarded", side_effect=_fake_walk),
-                patch.object(cf_mod, "relative_camera", side_effect=lambda _c, dx, dy: yaws.append((dx, dy))),
+                patch.object(cf_mod, "relative_camera", side_effect=lambda _c, dx, dy, **_kw: yaws.append((dx, dy))),
             ):
                 stage = action._try_inland_edge_nudge(runtime, adapter, "left", tracker=cf_mod.CoastalAdaptiveTracker())
 
@@ -2938,7 +3034,7 @@ class TestCoastalInlandEdgeNudge(unittest.TestCase):
 
         with (
             patch.object(action, "_walk_guarded", side_effect=_fake_walk_lost),
-            patch.object(cf_mod, "relative_camera", side_effect=lambda _c, dx, dy: yaws_lost.append((dx, dy))),
+            patch.object(cf_mod, "relative_camera", side_effect=lambda _c, dx, dy, **_kw: yaws_lost.append((dx, dy))),
         ):
             self.assertEqual(action._try_inland_edge_nudge(runtime, adapter, "right", tracker=cf_mod.CoastalAdaptiveTracker()), 0)
         # Unwinds the Stage-1 inland yaw (-55 -> +55) and steps seaward ("right") back onto the shore lane
@@ -2963,7 +3059,7 @@ class TestCoastalInlandEdgeNudge(unittest.TestCase):
 
         with (
             patch.object(action, "_walk_guarded", side_effect=_fake_walk_wall),
-            patch.object(cf_mod, "relative_camera", side_effect=lambda _c, dx, dy: yaws_wall.append((dx, dy))),
+            patch.object(cf_mod, "relative_camera", side_effect=lambda _c, dx, dy, **_kw: yaws_wall.append((dx, dy))),
         ):
             self.assertEqual(action._try_inland_edge_nudge(runtime, adapter, "right", tracker=cf_mod.CoastalAdaptiveTracker()), 0)
         # Yaw is capped at 2 inland nudges (-55, -55) and unwound (+110) before seaward return.
@@ -2992,7 +3088,7 @@ class TestCoastalInlandEdgeNudge(unittest.TestCase):
 
         with (
             patch.object(action, "_walk_guarded", side_effect=_fake_walk),
-            patch.object(cf_mod, "relative_camera", side_effect=lambda _c, dx, dy: yaws.append((dx, dy))),
+            patch.object(cf_mod, "relative_camera", side_effect=lambda _c, dx, dy, **_kw: yaws.append((dx, dy))),
             patch.object(
                 action,
                 "_return_seaward_after_bypass",
@@ -3109,7 +3205,7 @@ class TestCoastalInlandEdgeNudge(unittest.TestCase):
     def test_unwind_yaw_splits_large_accumulated_turn_into_safe_chunks(self) -> None:
         runtime = SimpleNamespace(stopped=False, controller=object(), sleep=lambda _s: True)
         steps: list[int] = []
-        with patch.object(cf_mod, "relative_camera", side_effect=lambda _c, dx, _dy: steps.append(dx)):
+        with patch.object(cf_mod, "relative_camera", side_effect=lambda _c, dx, _dy, **_kw: steps.append(dx)):
             cf_mod.CoastalFishingAction._unwind_yaw(runtime, 620)
         self.assertEqual(sum(steps), -620)
         self.assertTrue(all(abs(s) <= 240 for s in steps))

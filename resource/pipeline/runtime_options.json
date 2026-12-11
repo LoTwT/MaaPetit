@@ -15,6 +15,14 @@
       "profile": "Windowed16x9"
     }
   },
+  "MaaPetit_MouseMotion": {
+    "recognition": "DirectHit",
+    "action": "Custom",
+    "custom_action": "maapetit.feature_settings",
+    "custom_action_param": {
+      "speed": "instant"
+    }
+  },
   "MaaPetit_NetworkReconnect": {
     "recognition": "DirectHit",
     "action": "Custom",

@@ -1,16 +1,17 @@
 import { useEffect } from 'react';
 
-import i18n from '@/i18n';
 import { maaService, type MaaCallbackDetails } from '@/services/maaService';
 import { consumeScheduleTrigger } from '@/services/scheduleService';
 import { clearManualStopRequested, consumeManualStopRequested } from '@/services/taskStopService';
 import { useAppStore } from '@/stores/appStore';
 import type { SelectedTask } from '@/types/interface';
-import { buildFishingSummary } from '@/utils/fishingSummary';
+import { loadFishingAggregate } from '@/utils/fishingSummary';
 import { loggers } from '@/utils/logger';
-import { sanitizeNotificationText } from '@/utils/notificationText';
+import { buildNotificationReport, type TaskReportEvidence } from '@/utils/notificationReport';
+import { renderPlain } from '@/utils/notificationRenderers';
+import { notificationSecrets } from '@/utils/notificationText';
 import { dispatchExternalNotification } from '@/utils/sendExternalNotification';
-import { resolveTaskFailureReason } from '@/utils/taskFailureHints';
+
 import { isTauri } from '@/utils/paths';
 
 const log = loggers.task;
@@ -27,14 +28,8 @@ const log = loggers.task;
  * 这是有意修正行为：旧版在冲突场景可能误走 sendWhenComplete，本版改为更保守的
  * sendWhenError；常规停止、无可归属结果与定时启动失败的触发边界保持不变。
  */
-interface TaskEvidence {
-  taskId: number;
-  label: string;
-  /** 任务入口名，只用于白名单失败提示；不保存原始异常。 */
-  entry?: string;
-  seenSucceeded: boolean;
-  seenFailed: boolean;
-}
+// The entry name is used only for allowlisted failure guidance.
+type TaskEvidence = TaskReportEvidence;
 
 interface RunResult {
   tasks: Map<number, TaskEvidence>;
@@ -71,36 +66,6 @@ const PENDING_REPLAY_GRACE_MS = 1_500;
  * 也不改写已发出的报告。代次与缓存无法证明跨轮归属，未知事件不会被强绑到实例上，
  * 因此不承诺发现所有冲突，也不额外引入等待窗口或持久队列。
  */
-
-function pad2(value: number): string {
-  return String(value).padStart(2, '0');
-}
-
-/** 同一天只写 HH:MM，跨天时带上日期，避免定时每日报告的时间含糊。 */
-function formatTimeOfDay(ms: number, referenceMs: number): string {
-  const date = new Date(ms);
-  const reference = new Date(referenceMs);
-  const time = `${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
-  const sameDay =
-    date.getFullYear() === reference.getFullYear() &&
-    date.getMonth() === reference.getMonth() &&
-    date.getDate() === reference.getDate();
-  return sameDay ? time : `${date.getMonth() + 1}/${date.getDate()} ${time}`;
-}
-
-function formatDuration(startMs: number, endMs: number): string {
-  const totalMinutes = Math.max(0, Math.round((endMs - startMs) / 60_000));
-  if (totalMinutes >= 60) {
-    return i18n.t('taskRuntime.notifyDurationHoursMinutes', {
-      hours: Math.floor(totalMinutes / 60),
-      minutes: totalMinutes % 60,
-    });
-  }
-  if (totalMinutes >= 1) {
-    return i18n.t('taskRuntime.notifyDurationMinutes', { minutes: totalMinutes });
-  }
-  return i18n.t('taskRuntime.notifyDurationUnderMinute');
-}
 
 /**
  * 运行结果通知器的核心逻辑（不依赖 React，便于在 Node 环境做单测）。
@@ -168,11 +133,11 @@ export function createRunResultNotifier(): () => void {
     return null;
   };
 
-  /** 任务显示名：优先后端回填的 taskIdToName，其次自定义名/任务名，全部做脱敏与长度收敛。 */
+  /** 任务显示名优先使用后端回填，其次取自定义名或任务名。渲染时统一清洗。 */
   const resolveTaskLabel = (taskId: number, task: SelectedTask): string => {
     const state = useAppStore.getState();
     const name = state.taskIdToName[taskId] || task.customName || task.taskName;
-    return sanitizeNotificationText(name) || i18n.t('taskRuntime.notifyUnnamedTask');
+    return name || '';
   };
 
   /**
@@ -320,12 +285,7 @@ export function createRunResultNotifier(): () => void {
     if (!delivery.enable || configs.length === 0 || !result) return;
 
     const evidence = Array.from(result.tasks.values());
-    const confirmedSucceeded = evidence.filter(
-      (item) => item.seenSucceeded && !item.seenFailed,
-    );
-    const confirmedFailed = evidence.filter((item) => !item.seenSucceeded && item.seenFailed);
-    const conflicted = evidence.filter((item) => item.seenSucceeded && item.seenFailed);
-    const hasFailedEvidence = confirmedFailed.length > 0 || conflicted.length > 0;
+    const hasFailedEvidence = evidence.some((item) => item.seenFailed);
     if (hasFailedEvidence ? !delivery.sendWhenError : !delivery.sendWhenComplete) return;
     const signature = `${instanceId}|${startedAt ?? 'unknown'}|${evidence
       .map((item) => `${item.taskId}:${item.seenSucceeded ? 's' : ''}${item.seenFailed ? 'f' : ''}`)
@@ -338,72 +298,25 @@ export function createRunResultNotifier(): () => void {
     }
 
     const instance = latest.instances.find((item) => item.id === instanceId);
-    const instanceName =
-      sanitizeNotificationText(instance?.name) || sanitizeNotificationText(instanceId);
     const endedAt = Date.now();
-    const separator = i18n.t('residentAssist.itemSeparator');
-    const lines = [i18n.t('taskRuntime.notifyConfig', { name: instanceName })];
-    if (scheduleMark) {
-      lines.push(
-        i18n.t('taskRuntime.notifySourceSchedule', {
-          policy: sanitizeNotificationText(scheduleMark.policyName),
-          time: sanitizeNotificationText(scheduleMark.slotLabel),
-        }),
-      );
-    }
-    if (startedAt) {
-      lines.push(
-        i18n.t('taskRuntime.notifyTimeRange', {
-          start: formatTimeOfDay(startedAt, endedAt),
-          end: formatTimeOfDay(endedAt, endedAt),
-          duration: formatDuration(startedAt, endedAt),
-        }),
-      );
-    }
-    if (confirmedSucceeded.length > 0) {
-      lines.push(
-        i18n.t('taskRuntime.notifySucceededList', {
-          count: confirmedSucceeded.length,
-          tasks: confirmedSucceeded.map((item) => item.label).join(separator),
-        }),
-      );
-    } else {
-      lines.push(i18n.t('taskRuntime.notifySucceeded', { count: 0 }));
-    }
-    for (const failed of confirmedFailed) {
-      const reason = resolveTaskFailureReason({
-        entryName: failed.entry ?? '',
-        taskLabel: failed.label,
-      });
-      lines.push(
-        i18n.t('taskRuntime.notifyFailedItem', {
-          task: `${failed.label}（${reason}）`,
-        }),
-      );
-    }
-    for (const conflict of conflicted) {
-      lines.push(i18n.t('taskRuntime.notifyConflictItem', { task: conflict.label }));
-    }
-    // 挂机钓鱼场景：本轮有钓鱼场次时附渔获小结（读取失败自动跳过）
-    if (startedAt) {
-      const fishingSummary = await buildFishingSummary(startedAt, endedAt);
-      if (fishingSummary) lines.push('', fishingSummary);
-    }
-    let title: string;
-    if (confirmedFailed.length > 0) {
-      title =
-        conflicted.length > 0
-          ? i18n.t('taskRuntime.notifyMixedTitle', {
-              failed: confirmedFailed.length,
-              conflicts: conflicted.length,
-            })
-          : i18n.t('taskRuntime.notifyFailedTitle', { count: confirmedFailed.length });
-    } else if (conflicted.length > 0) {
-      title = i18n.t('taskRuntime.notifyConflictTitle', { count: conflicted.length });
-    } else {
-      title = i18n.t('taskRuntime.notifySuccessTitle');
-    }
-    await dispatchExternalNotification(configs, title, lines.join('\n'));
+    const fishing = startedAt !== undefined && delivery.includeFishingStats !== false
+      ? await loadFishingAggregate(startedAt, endedAt)
+      : null;
+    const report = buildNotificationReport({
+      kind: 'run_result',
+      completeness: 'unknown',
+      instanceName: instance?.name,
+      source: scheduleMark ? {
+        kind: 'schedule',
+        policyName: scheduleMark.policyName,
+        slotLabel: scheduleMark.slotLabel,
+      } : undefined,
+      time: startedAt === undefined ? undefined : { startedAt, endedAt, approximate: true },
+      tasks: evidence,
+      fishing: fishing ?? undefined,
+    }, notificationSecrets(configs));
+    const { title, content } = renderPlain(report, delivery);
+    await dispatchExternalNotification(configs, title, content);
   };
 
   /** 停止事件入口：还有回调没归属时先挂起，等回放或超时后再结算。 */

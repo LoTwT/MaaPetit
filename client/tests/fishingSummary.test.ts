@@ -814,10 +814,8 @@ describe('buildFishingSummary', () => {
     mockInvoke.mockRejectedValueOnce(new Error('ledger unavailable'));
 
     await expect(buildFishingSummary(RUN_START, RUN_END)).resolves.toBeNull();
-    expect(mockWarn).toHaveBeenCalledWith(
-      '读取渔获统计生成通知小结失败:',
-      expect.any(Error),
-    );
+    expect(mockWarn).toHaveBeenCalledWith('读取渔获统计生成通知小结失败');
+    expect(JSON.stringify(mockWarn.mock.calls)).not.toContain('ledger unavailable');
   });
 
   it('没有重叠场次时返回 null', async () => {

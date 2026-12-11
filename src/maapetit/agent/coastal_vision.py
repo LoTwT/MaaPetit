@@ -128,6 +128,7 @@ FISH_TARGET_QUALITIES = ("all", "gold_priority", "gold_only")
 RECAST_SEARCH_RADIUS_PX = 260.0
 COASTAL_FISH_MAX_Y = 665
 _CAST_TARGET_SNAP_RADIUS = 210.0
+_CAST_TARGET_CAMERA_SHIFT_REANCHOR_RADIUS = 460.0
 _CAST_TARGET_HIT_RADIUS = 135.0
 _COASTAL_CAST_VERIFY_RADIUS = 100.0  # Screen pixels at the normalized 1280x720 resolution.
 _COASTAL_CAST_RECHECK_DRIFT = 40.0
@@ -3359,6 +3360,10 @@ def aim_and_cast_reticle(
       detected fish shadow, and if none is detected (or target wasn't locked), sweeps across
       castable water watching for solid `hit` on every frame. If no fish is in range after the
       sweep, returns off dry land (`red`) onto valid water before releasing as a safe fallback.
+
+    All `relative_camera()` calls here pass `humanize=False`: this is a tight per-frame
+    proportional closed loop against `timeout_s`, and stacking humanized sub-stepping on top
+    of its own corrections would slow convergence and risk timing out the aim.
     """
     from maapetit.agent.fishing_vision import (
         CENTER_TOAST_ROI, NO_STAMINA_KEYWORDS, is_idle_hud, retract_cast_and_wait,
@@ -3432,6 +3437,7 @@ def aim_and_cast_reticle(
     # Holding LMB pans/zooms the aiming camera in both coastal and Bazaar modes, so
     # `initial_target` is in pre-aim coordinates until re-anchored on the locked aiming camera.
     first_live_snap = True
+    first_snap_miss_streak = 0
     live_fish_synced = False
     last_frame = runtime.capture()
     vertical_scale = runtime.capture_vertical_scale
@@ -3644,7 +3650,7 @@ def aim_and_cast_reticle(
                             fish_vx = fish_vy = 0.0
                             vel_samples = 0
                             reticle_history.record(ret, (dx, dy))
-                            relative_camera(runtime.controller, dx, dy)
+                            relative_camera(runtime.controller, dx, dy, humanize=False)
                             runtime.log(
                                 f"抛竿前收心：鱼影偏离落点中心 {edge_dist:.0f}px，微调一次后重新确认。",
                                 detail=True,
@@ -3710,7 +3716,7 @@ def aim_and_cast_reticle(
                         cdy = int(max(-180, min(180, round(edge_dy * step_frac * gain_y))))
                         if abs(cdx) >= 10 or abs(cdy) >= 10:
                             reticle_history.record(ret, (cdx, cdy))
-                            relative_camera(runtime.controller, cdx, cdy)
+                            relative_camera(runtime.controller, cdx, cdy, humanize=False)
                             runtime.sleep(0.065)
                             post = runtime.capture()
                             last_frame = post
@@ -3733,7 +3739,7 @@ def aim_and_cast_reticle(
                                 )
                                 break
                             # Slipped off solid lock -> immediately step back to the confirmed solid spot.
-                            relative_camera(runtime.controller, -cdx, -cdy)
+                            relative_camera(runtime.controller, -cdx, -cdy, humanize=False)
                             runtime.sleep(0.065)
                             back = runtime.capture()
                             last_frame = back
@@ -3783,7 +3789,7 @@ def aim_and_cast_reticle(
                     ndy = int(max(-85, min(85, round((aim_ty - ret.cy) * gain_y * 0.75))))
                     if abs(ndx) >= 16 or abs(ndy) >= 16:
                         reticle_history.record(ret, (ndx, ndy))
-                        relative_camera(runtime.controller, ndx, ndy)
+                        relative_camera(runtime.controller, ndx, ndy, humanize=False)
                         runtime.sleep(0.065)
                         post = runtime.capture()
                         last_frame = post
@@ -3804,7 +3810,7 @@ def aim_and_cast_reticle(
                             break
                         # If the small lead nudge stepped off the solid ring, immediately step back
                         # onto the confirmed solid lock instead of drifting into empty water.
-                        relative_camera(runtime.controller, -ndx, -ndy)
+                        relative_camera(runtime.controller, -ndx, -ndy, humanize=False)
                         runtime.sleep(0.065)
                         back = runtime.capture()
                         last_frame = back
@@ -3844,6 +3850,31 @@ def aim_and_cast_reticle(
                     dt_f = now_t - last_fish_at
                     radius = _CAST_TARGET_SNAP_RADIUS if first_live_snap else _fish_tracking_radius(dt_f)
                     matched = match_fish_shadow(fishes, xy, max_distance=radius, is_gold=target_is_gold)
+                    if matched is None and first_live_snap:
+                        # Entering LMB aiming pans/zooms the camera, which can shift edge/corner
+                        # pre-aim targets by > _CAST_TARGET_SNAP_RADIUS toward screen center.
+                        # If the stale pre-aim neighborhood stays empty for 2 consecutive frames
+                        # while a quality-compatible live fish is visible on the locked aiming
+                        # camera, re-anchor instead of clamping onto stale corner coordinates.
+                        first_snap_miss_streak += 1
+                        if first_snap_miss_streak >= 2:
+                            require_gold_reanchor = target_is_gold or quality_policy == "gold_only"
+                            reanchor = match_fish_shadow(
+                                fishes,
+                                xy,
+                                max_distance=_CAST_TARGET_CAMERA_SHIFT_REANCHOR_RADIUS,
+                                is_gold=True if require_gold_reanchor else None,
+                            )
+                            if reanchor is not None:
+                                matched = reanchor
+                                first_snap_miss_streak = 0
+                                clamped_streak = 0
+                                runtime.log(
+                                    f"抛竿态镜头偏移较大，已重锚至当前画面鱼影（{int(reanchor.cx)},{int(reanchor.cy)}）继续瞄准。",
+                                    detail=True,
+                                )
+                    elif matched is not None:
+                        first_snap_miss_streak = 0
                     if matched is None and target_is_gold and not first_live_snap:
                         # The gold outline can flicker. Keep a close match without changing its grade.
                         matched = match_fish_shadow(all_fishes, xy, max_distance=55.0)
@@ -4142,7 +4173,7 @@ def aim_and_cast_reticle(
 
             reticle_history.record(ret, (dx, dy))
             for step_dx, step_dy in _split_reticle_move(dx, dy):
-                relative_camera(runtime.controller, step_dx, step_dy)
+                relative_camera(runtime.controller, step_dx, step_dy, humanize=False)
             runtime.sleep(_CAST_AIM_STEP_SETTLE_S)
 
         if runtime.stopped:
@@ -4206,7 +4237,7 @@ def aim_and_cast_reticle(
                     for cancel_dx, cancel_dy in [(0, 240)] * 5:
                         if runtime.stopped:
                             return AimResult("stopped", last_frame, drop_xy)
-                        relative_camera(runtime.controller, cancel_dx, cancel_dy)
+                        relative_camera(runtime.controller, cancel_dx, cancel_dy, humanize=False)
                         runtime.sleep(0.07)
                         chk = runtime.capture()
                         last_frame = chk
@@ -4247,7 +4278,7 @@ def aim_and_cast_reticle(
                         else:
                             drag_dx, drag_dy = land_dir * 260, 180
                         for cdx, cdy in _split_reticle_move(drag_dx, drag_dy, max_dy_chunk=260):
-                            relative_camera(runtime.controller, cdx, cdy)
+                            relative_camera(runtime.controller, cdx, cdy, humanize=False)
                         runtime.sleep(0.065)
                         chk = runtime.capture()
                         last_frame = chk
@@ -4289,7 +4320,7 @@ def aim_and_cast_reticle(
                         ey = last_water_ret[1] - r_chk.cy
                         dx = int(max(-520, min(520, round(ex * gain_x))))
                         dy = int(max(-260, min(260, round(ey * gain_y))))
-                        relative_camera(runtime.controller, dx, dy)
+                        relative_camera(runtime.controller, dx, dy, humanize=False)
                         runtime.sleep(0.07)
                         chk = runtime.capture()
                         last_frame = chk

@@ -310,6 +310,8 @@ pub fn run() {
             commands::aggregator::aggregator_cache_status,
             commands::aggregator::aggregator_clear_cache,
             commands::account_state::get_account_state,
+            commands::redeem_codes::get_redeem_codes_state,
+            commands::redeem_codes::set_redeem_code_status,
             commands::fishing_stats::get_fishing_stats,
             commands::fishing_stats::clear_fishing_stats,
             commands::fishing_overlay::sync_fishing_overlay,

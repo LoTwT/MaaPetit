@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import i18n from '@/i18n';
+import { sanitizeNotificationText } from '@/utils/notificationText';
 import type { FishingSessionEntry, FishingStatsResponse } from '@/components/FishingReportPanel';
 import { useAccountStateStore } from '@/stores/accountStateStore';
 import { getFishRarity } from '@/utils/fishRarity';
@@ -414,9 +415,12 @@ function formatRareList(aggregate: FishingAggregate): string {
       fish.rarity === 'gold'
         ? 'taskRuntime.notifyFishingGoldFish'
         : 'taskRuntime.notifyFishingPurpleFish',
-      { name: fish.name, count: fish.count },
+      { name: sanitizeNotificationText(fish.name) || i18n.t('notificationReport.reportHidden'), count: fish.count },
     ),
   );
+  if (aggregate.rareFish.length > 10) {
+    shown.push(i18n.t('notificationReport.reportMoreFish', { count: aggregate.rareFish.length - 10 }));
+  }
   return shown.join(i18n.t('residentAssist.itemSeparator'));
 }
 
@@ -429,7 +433,18 @@ function hasCompleteEmptyRareList(aggregate: FishingAggregate): boolean {
   );
 }
 
-export function formatFishingSummary(aggregate: FishingAggregate): string {
+export function formatFishingSummary(aggregate: FishingAggregate, compact = false): string {
+  if (compact) {
+    return [
+      i18n.t('taskRuntime.notifyFishingHeader'),
+      i18n.t('notificationReport.fishingCompactCatches', { value: formatValue(aggregate.catches) }),
+      i18n.t('notificationReport.fishingCompactDuration', { value: formatDurationValue(aggregate.durationSecs) }),
+      i18n.t('notificationReport.fishingCompactQuality', {
+        gold: formatValue(aggregate.goldRarity),
+        purple: formatValue(aggregate.purple),
+      }),
+    ].join('\n');
+  }
   const lines: string[] = [i18n.t('taskRuntime.notifyFishingHeader')];
   const core = [aggregate.casts, aggregate.catches, aggregate.durationSecs];
 
@@ -511,7 +526,7 @@ export function formatFishingSummary(aggregate: FishingAggregate): string {
 
   if (aggregate.stopReason) {
     lines.push(
-      i18n.t('taskRuntime.notifyFishingStopReason', { reason: aggregate.stopReason }),
+      i18n.t('taskRuntime.notifyFishingStopReason', { reason: sanitizeNotificationText(aggregate.stopReason) || i18n.t('notificationReport.reportHidden') }),
     );
   }
   lines.push(i18n.t('taskRuntime.notifyFishingOverlapNote'));
@@ -548,11 +563,11 @@ function isProvenNoFishingActivity(aggregate: FishingAggregate): boolean {
   );
 }
 
-/** 读取渔获统计并生成本轮钓鱼小结；无有效数据、无钓鱼活动或读取失败时返回 null。 */
-export async function buildFishingSummary(
+/** 读取本轮时间窗口内有重叠的钓鱼场次并聚合。 */
+export async function loadFishingAggregate(
   runStartMs: number,
   runEndMs: number,
-): Promise<string | null> {
+): Promise<FishingAggregate | null> {
   try {
     const first = await invoke<FishingStatsResponse>('get_fishing_stats', {
       accountKey: useAccountStateStore.getState().data?.account_key ?? null,
@@ -577,9 +592,14 @@ export async function buildFishingSummary(
     const aggregate = aggregateFishingSessions(sessions);
     if (!hasRecordedFishingData(aggregate)) return null;
     if (isProvenNoFishingActivity(aggregate)) return null;
-    return formatFishingSummary(aggregate);
-  } catch (error) {
-    log.warn('读取渔获统计生成通知小结失败:', error);
+    return aggregate;
+  } catch {
+    log.warn('读取渔获统计生成通知小结失败');
     return null;
   }
+}
+
+export async function buildFishingSummary(runStartMs: number, runEndMs: number): Promise<string | null> {
+  const aggregate = await loadFishingAggregate(runStartMs, runEndMs);
+  return aggregate ? formatFishingSummary(aggregate) : null;
 }

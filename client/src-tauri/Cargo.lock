@@ -3119,7 +3119,7 @@ dependencies = [
 
 [[package]]
 name = "mxu"
-version = "2.7.1-maapetit.23"
+version = "2.7.1-maapetit.24"
 dependencies = [
  "aes-gcm",
  "axum",

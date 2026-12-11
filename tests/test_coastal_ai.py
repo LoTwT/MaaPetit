@@ -334,7 +334,7 @@ class TestCoastalAIHelpers(unittest.TestCase):
             return t_now[0]
 
         with (
-            patch.object(cf_mod, "relative_camera", side_effect=lambda _c, dx, _dy: yaws.append(dx)),
+            patch.object(cf_mod, "relative_camera", side_effect=lambda _c, dx, _dy, **_kw: yaws.append(dx)),
             patch.object(cf_mod, "segment_coastal_scene", side_effect=lambda *_a, **_kw: next(seg_seq, (ocean_shore, p5))),
             patch.object(cf_mod, "coastal_scene_motion", return_value=12.0),
             patch.object(cf_mod.task_time, "monotonic", side_effect=_fake_mono),
@@ -1003,7 +1003,7 @@ class TestCoastalAIHelpers(unittest.TestCase):
             patch.object(cf_mod, "get_coastal_pier_localizer", return_value=_FakePierLoc()),
             patch.object(cf_mod, "segment_coastal_scene", side_effect=lambda *_a, **_kw: next(seg_seq, (shore_oc, empty_pr))),
             patch.object(cf_mod, "coastal_scene_motion", return_value=9.0),
-            patch.object(cf_mod, "relative_camera", side_effect=lambda _c, dx, dy: (cam_moves.append((dx, dy)), True)[1]),
+            patch.object(cf_mod, "relative_camera", side_effect=lambda _c, dx, dy, **_kw: (cam_moves.append((dx, dy)), True)[1]),
             patch.object(cf_mod.task_time, "monotonic", side_effect=_fake_mono),
         ):
             ok = action._bypass_pier_obstacle(
@@ -1107,7 +1107,7 @@ class TestCoastalAIHelpers(unittest.TestCase):
             patch.object(cf_mod, "get_coastal_pier_localizer", return_value=_FakePierLoc()),
             patch.object(cf_mod, "segment_coastal_scene", side_effect=lambda *_a, **_kw: next(seg_seq, (shore_oc, empty_pr))),
             patch.object(cf_mod, "coastal_scene_motion", return_value=9.0),
-            patch.object(cf_mod, "relative_camera", side_effect=lambda _c, dx, dy: (cam_moves.append((dx, dy)), True)[1]),
+            patch.object(cf_mod, "relative_camera", side_effect=lambda _c, dx, dy, **_kw: (cam_moves.append((dx, dy)), True)[1]),
             patch.object(cf_mod.task_time, "monotonic", side_effect=_fake_mono),
         ):
             ok = action._bypass_pier_obstacle(
@@ -1252,7 +1252,7 @@ class TestCoastalAIHelpers(unittest.TestCase):
         rt_a = SimpleNamespace(stopped=False, controller=object(), capture=lambda: deep_sea_bgr, sleep=lambda _s: None)
         ad_a = SimpleNamespace(release=lambda: None, check=lambda: None)
         with (
-            patch.object(cf_mod, "relative_camera", side_effect=lambda _c, dx, dy: (cam_a.append((dx, dy)), True)[1]),
+            patch.object(cf_mod, "relative_camera", side_effect=lambda _c, dx, dy, **_kw: (cam_a.append((dx, dy)), True)[1]),
             patch.object(cf_mod, "segment_coastal_scene", side_effect=lambda *_a, **_kw: next(seg_a_iter)),
             patch.object(cf_mod, "extend_ocean_with_surf", side_effect=lambda _f, oc, **_kw: oc),
             patch.object(cf_mod, "detect_ocean_side", return_value="left"),
@@ -1280,7 +1280,7 @@ class TestCoastalAIHelpers(unittest.TestCase):
         rt_b = SimpleNamespace(stopped=False, controller=object(), capture=lambda: next(f_iter, deep_sea_bgr), sleep=lambda _s: None)
         ad_b = SimpleNamespace(release=lambda: None, check=lambda: None)
         with (
-            patch.object(cf_mod, "relative_camera", side_effect=lambda _c, dx, dy: (cam_b.append((dx, dy)), True)[1]),
+            patch.object(cf_mod, "relative_camera", side_effect=lambda _c, dx, dy, **_kw: (cam_b.append((dx, dy)), True)[1]),
             patch.object(cf_mod, "segment_coastal_scene", side_effect=lambda *_a, **_kw: next(s_iter)),
             patch.object(cf_mod, "extend_ocean_with_surf", side_effect=lambda _f, oc, **_kw: oc),
             patch.object(cf_mod, "detect_ocean_side", return_value="right"),
@@ -1357,7 +1357,7 @@ class TestCoastalAIHelpers(unittest.TestCase):
             patch.object(cf_mod, "CoastalSampleCollector", return_value=SimpleNamespace(submit=lambda *a, **kw: None)),
             patch.object(cf_mod, "FishingSessionTracker", return_value=SimpleNamespace(finish=lambda *a, **kw: None, try_detect_account=lambda *a, **kw: "default", fish_rarity={})),
             patch.object(action, "_pitch_to_top_down"),
-            patch.object(cf_mod, "relative_camera", side_effect=lambda _c, dx, dy: (cam_c.append((dx, dy)), True)[1]),
+            patch.object(cf_mod, "relative_camera", side_effect=lambda _c, dx, dy, **_kw: (cam_c.append((dx, dy)), True)[1]),
             patch.object(cf_mod, "segment_open_ocean", side_effect=_seg_open_c),
             patch.object(cf_mod, "extend_ocean_with_surf", side_effect=lambda _f, oc, **_kw: oc),
             patch.object(cf_mod, "detect_ocean_side", side_effect=lambda _f, ocean_mask=None: "right" if (ocean_mask is close_oc) else None),
@@ -1387,7 +1387,7 @@ class TestCoastalAIHelpers(unittest.TestCase):
         rt_d = SimpleNamespace(stopped=False, controller=object(), capture=lambda: deep_sea_bgr, sleep=lambda _s: None)
         ad_d = SimpleNamespace(release=lambda: None, check=lambda: None)
         with (
-            patch.object(cf_mod, "relative_camera", side_effect=lambda _c, dx, dy: (cam_d.append((dx, dy)), True)[1]),
+            patch.object(cf_mod, "relative_camera", side_effect=lambda _c, dx, dy, **_kw: (cam_d.append((dx, dy)), True)[1]),
             patch.object(cf_mod, "segment_coastal_scene", side_effect=_seg_d),
             patch.object(cf_mod, "extend_ocean_with_surf", side_effect=lambda _f, oc, **_kw: oc),
             patch.object(cf_mod, "detect_ocean_side", return_value="left"),
@@ -1441,7 +1441,7 @@ class TestCoastalAIHelpers(unittest.TestCase):
         ai_fish_1 = cv_mod.FishShadow(480.0, 340.0, 400, 80.0, (460, 325, 40, 30), 160.0, False, "ai_fish")
 
         with (
-            patch("maapetit.agent.navigation.controller.relative_camera", side_effect=lambda _c, dx, dy: (moves_1.append((dx, dy)), True)[1]),
+            patch("maapetit.agent.navigation.controller.relative_camera", side_effect=lambda _c, dx, dy, **_kw: (moves_1.append((dx, dy)), True)[1]),
             patch("maapetit.agent.task_control.task_time.monotonic", side_effect=lambda: fake_clock[0]),
             patch.object(fv_mod, "set_left_hold", return_value=True),
             patch.object(cv_mod, "segment_open_ocean", return_value=oc),
@@ -1464,7 +1464,7 @@ class TestCoastalAIHelpers(unittest.TestCase):
         ])
         coastal.detect_cast_reticle = lambda _f, **kw: next(seq_2, None)
         with (
-            patch("maapetit.agent.navigation.controller.relative_camera", side_effect=lambda _c, dx, dy: (moves_2.append((dx, dy)), True)[1]),
+            patch("maapetit.agent.navigation.controller.relative_camera", side_effect=lambda _c, dx, dy, **_kw: (moves_2.append((dx, dy)), True)[1]),
             patch("maapetit.agent.task_control.task_time.monotonic", side_effect=lambda: fake_clock[0]),
             patch.object(fv_mod, "set_left_hold", return_value=True),
             patch.object(cv_mod, "segment_open_ocean", return_value=oc),
@@ -1487,7 +1487,7 @@ class TestCoastalAIHelpers(unittest.TestCase):
         ])
         coastal.detect_cast_reticle = lambda _f, **kw: next(seq_3, None)
         with (
-            patch("maapetit.agent.navigation.controller.relative_camera", side_effect=lambda _c, dx, dy: (moves_3.append((dx, dy)), True)[1]),
+            patch("maapetit.agent.navigation.controller.relative_camera", side_effect=lambda _c, dx, dy, **_kw: (moves_3.append((dx, dy)), True)[1]),
             patch("maapetit.agent.task_control.task_time.monotonic", side_effect=lambda: fake_clock[0]),
             patch.object(fv_mod, "set_left_hold", return_value=True),
             patch.object(cv_mod, "segment_open_ocean", return_value=oc),
@@ -1539,7 +1539,7 @@ class TestCoastalAIHelpers(unittest.TestCase):
         coastal.detect_cast_reticle = lambda _f, **kw: next(seq_1, None)
 
         with (
-            patch("maapetit.agent.navigation.controller.relative_camera", side_effect=lambda _c, dx, dy: (moves_1.append((dx, dy)), True)[1]),
+            patch("maapetit.agent.navigation.controller.relative_camera", side_effect=lambda _c, dx, dy, **_kw: (moves_1.append((dx, dy)), True)[1]),
             patch("maapetit.agent.task_control.task_time.monotonic", side_effect=lambda: fake_clock[0]),
             patch.object(fv_mod, "set_left_hold", return_value=True),
             patch.object(cv_mod, "segment_open_ocean", return_value=oc),
@@ -1566,7 +1566,7 @@ class TestCoastalAIHelpers(unittest.TestCase):
         ])
         coastal.detect_cast_reticle = lambda _f, **kw: next(seq_2, None)
         with (
-            patch("maapetit.agent.navigation.controller.relative_camera", side_effect=lambda _c, dx, dy: (moves_2.append((dx, dy)), True)[1]),
+            patch("maapetit.agent.navigation.controller.relative_camera", side_effect=lambda _c, dx, dy, **_kw: (moves_2.append((dx, dy)), True)[1]),
             patch("maapetit.agent.task_control.task_time.monotonic", side_effect=lambda: fake_clock[0]),
             patch.object(fv_mod, "set_left_hold", return_value=True),
             patch.object(cv_mod, "segment_open_ocean", return_value=oc),
@@ -1619,7 +1619,7 @@ class TestCoastalAIHelpers(unittest.TestCase):
         ai_fish = cv_mod.FishShadow(480.0, 340.0, 400, 82.0, (460, 325, 40, 30), 160.0, False, "ai_fish")
 
         with (
-            patch("maapetit.agent.navigation.controller.relative_camera", side_effect=lambda _c, dx, dy: (moves.append((dx, dy)), True)[1]),
+            patch("maapetit.agent.navigation.controller.relative_camera", side_effect=lambda _c, dx, dy, **_kw: (moves.append((dx, dy)), True)[1]),
             patch("maapetit.agent.task_control.task_time.monotonic", side_effect=lambda: fake_clock[0]),
             patch.object(fv_mod, "set_left_hold", return_value=True),
             patch.object(cv_mod, "segment_open_ocean", return_value=oc),
@@ -1667,7 +1667,7 @@ class TestCoastalAIHelpers(unittest.TestCase):
         pre_aim_fish = cv_mod.FishShadow(293.0, 322.0, 3390, 88.0, (265, 300, 56, 44), 350.0, False, "ai_fish")
 
         with (
-            patch("maapetit.agent.navigation.controller.relative_camera", side_effect=lambda _c, dx, dy: (moves.append((dx, dy)), True)[1]),
+            patch("maapetit.agent.navigation.controller.relative_camera", side_effect=lambda _c, dx, dy, **_kw: (moves.append((dx, dy)), True)[1]),
             patch("maapetit.agent.task_control.task_time.monotonic", side_effect=lambda: fake_clock[0]),
             patch.object(fv_mod, "set_left_hold", return_value=True),
             patch.object(cv_mod, "segment_open_ocean", return_value=oc),
@@ -1814,7 +1814,7 @@ class TestCoastalAIHelpers(unittest.TestCase):
         ai_fish = cv_mod.FishShadow(480.0, 340.0, 400, 82.0, (460, 325, 40, 30), 160.0, False, "ai_fish")
 
         with (
-            patch("maapetit.agent.navigation.controller.relative_camera", side_effect=lambda _c, dx, dy: (moves.append((dx, dy)), True)[1]),
+            patch("maapetit.agent.navigation.controller.relative_camera", side_effect=lambda _c, dx, dy, **_kw: (moves.append((dx, dy)), True)[1]),
             patch("maapetit.agent.task_control.task_time.monotonic", side_effect=lambda: fake_clock[0]),
             patch.object(fv_mod, "set_left_hold", return_value=True),
             patch.object(cv_mod, "segment_open_ocean", return_value=oc),
@@ -2035,7 +2035,7 @@ class TestCoastalAIHelpers(unittest.TestCase):
         moves: list[tuple[int, int]] = []
         rt = SimpleNamespace(stopped=False, controller=object(), sleep=lambda _s: None)
         ad = SimpleNamespace(check=lambda: None)
-        with patch.object(cf_mod, "relative_camera", side_effect=lambda _c, dx, dy: (moves.append((dx, dy)), True)[1]):
+        with patch.object(cf_mod, "relative_camera", side_effect=lambda _c, dx, dy, **_kw: (moves.append((dx, dy)), True)[1]):
             action._pitch_to_top_down(rt, ad)
         total_dy = sum(dy for _, dy in moves)
         self.assertGreaterEqual(total_dy, 2400)

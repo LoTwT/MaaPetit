@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ChevronDown, ChevronUp, Plus, QrCode, Send } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
@@ -12,6 +12,9 @@ import type { ExternalNotificationConfig, QqBotNotificationConfig } from '@/type
 import { isTauri } from '@/utils/paths';
 import { SwitchButton } from '@/components/FormControls';
 import { HelpTip } from '@/components/ui/HelpTip';
+import { buildNotificationPreview } from '@/utils/notificationReport';
+import { renderPlain } from '@/utils/notificationRenderers';
+import { legacyWebhookPreviewLength } from '@/utils/legacyWebhookPreview';
 
 type TestState = { status: 'sending' | 'success' | 'failed'; error?: string };
 
@@ -296,6 +299,12 @@ export function NotificationSection() {
 
   const channelName = (config: ExternalNotificationConfig) => channelLabelByType(config.type);
 
+  // 预览依赖当前语言与投递设置，跟随它们重算即可，避免每次渲染重新生成示例数据。
+  const preview = useMemo(
+    () => renderPlain(buildNotificationPreview(), delivery),
+    [delivery, t],
+  );
+
   // 通知发送依赖桌面端命令，Web UI 下整个分区不渲染（导航项在 SettingsPage 同步门控）
   if (!isTauri()) return null;
 
@@ -349,6 +358,65 @@ export function NotificationSection() {
         </div>
       </div>
 
+      {/* 报告详略与预览 */}
+      <div className="mp-card">
+        <div className="mp-set-row">
+          <div className="mp-set-row-left">
+            <div className="mp-set-row-label">
+              <span>{t('notificationReport.detailLevel')}</span>
+            </div>
+          </div>
+          <div className="mp-set-row-right">
+            <div
+              className="mp-segmented"
+              role="group"
+              aria-label={t('notificationReport.detailLevel')}
+            >
+              {([
+                { value: 'detailed', label: t('notificationReport.detailDetailed') },
+                { value: 'compact', label: t('notificationReport.detailCompact') },
+              ] as const).map((option) => {
+                const active = delivery.detailLevel === option.value;
+                return (
+                  <button
+                    key={option.value}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => setExternalNotificationDelivery({ detailLevel: option.value })}
+                    className={clsx('mp-segmented-item', active && 'is-active')}
+                  >
+                    {option.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+        <div className="mp-set-row">
+          <div className="mp-set-row-left">
+            <div className="mp-set-row-label">
+              <span>{t('notificationReport.includeFishingStats')}</span>
+            </div>
+          </div>
+          <div className="mp-set-row-right">
+            <SwitchButton
+              ariaLabel={t('notificationReport.includeFishingStats')}
+              value={delivery.includeFishingStats}
+              onChange={(v) => setExternalNotificationDelivery({ includeFishingStats: v })}
+            />
+          </div>
+        </div>
+      </div>
+
+      <div className="mp-card p-4 space-y-3">
+        <h3 className="text-sm font-medium text-text-primary">{t('notificationReport.previewTitle')}</h3>
+        <p className="text-xs text-text-muted">{t('notificationReport.previewHint')}</p>
+        <div className="rounded-lg border border-border bg-bg-primary p-3 text-sm text-text-primary">
+          <div className="font-medium">{preview.title}</div>
+          <div className="mt-1 whitespace-pre-wrap break-words">{preview.content}</div>
+        </div>
+      </div>
+
       {/* 渠道列表头（方案 B） */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h3 className="text-sm font-bold text-text-primary">
@@ -369,6 +437,9 @@ export function NotificationSection() {
       {/* 渠道卡片（方案 B：已配默认折叠摘要，未配/新建/扫码中自动展开） */}
       {configs.map((config) => {
         const testState = testStates[config.id];
+        const previewBytes = config.type === 'legacyWebhook' && config.url.trim()
+          ? legacyWebhookPreviewLength(config.url, preview)
+          : 0;
         const bindState = config.type === 'qqBot' ? bindStates[config.id] : undefined;
         const configured = isChannelConfigured(config);
         const expanded = isChannelExpanded(config);
@@ -655,6 +726,16 @@ export function NotificationSection() {
                       placeholder="https://"
                       className={inputClassName}
                     />
+                    {previewBytes > 0 && (
+                      <p className="text-xs text-text-muted mt-1">
+                        {t('notificationReport.legacyPreviewLength', { bytes: previewBytes })}
+                      </p>
+                    )}
+                    {previewBytes > 2000 && (
+                      <p role="status" className={previewBytes > 4096 ? 'text-xs text-error' : 'text-xs text-amber-500'}>
+                        {t(previewBytes > 4096 ? 'notificationReport.legacyLengthHigh' : 'notificationReport.legacyLengthWarning')}
+                      </p>
+                    )}
                   </div>
                 )}
               </div>
