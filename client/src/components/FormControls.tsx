@@ -35,8 +35,6 @@ export function SwitchButton({ value, onChange, disabled, tabIndex, ariaLabel }:
       onClick={() => !disabled && onChange(!value)}
       disabled={disabled}
       tabIndex={tabIndex}
-      aria-label={ariaLabel}
-      aria-pressed={value}
       className={clsx(
         'relative w-11 h-6 rounded-full transition-colors flex-shrink-0',
         value ? 'bg-accent' : 'bg-bg-active',

@@ -98,16 +98,22 @@ export function CreatureWorkbenchModal({
     modeGroup.current = group;
     if (!group) return;
     return () => {
-      pendingFocusIndex.current = Array.from(group.children).findIndex(
-        (button) => button === document.activeElement,
-      );
+      const children = group.children;
+      pendingFocusIndex.current =
+        children && typeof document !== 'undefined'
+          ? Array.from(children).findIndex((button) => button === document.activeElement)
+          : -1;
       modeGroup.current = null;
     };
   }, []);
   useLayoutEffect(() => {
-    const button = modeGroup.current?.children[pendingFocusIndex.current];
-    if (button instanceof HTMLButtonElement) button.focus();
+    const idx = pendingFocusIndex.current;
     pendingFocusIndex.current = -1;
+    if (idx < 0) return;
+    const button = modeGroup.current?.children?.[idx];
+    if (button && typeof (button as { focus?: unknown }).focus === 'function') {
+      (button as HTMLElement).focus();
+    }
   });
   const [mode, setMode] = useState<WorkbenchMode>('browse');
   const [id, setId] = useState(initialCreatureId);

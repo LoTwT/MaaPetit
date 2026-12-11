@@ -48,7 +48,7 @@ it('keeps fishing statistics enabled in both detail modes', () => {
   const compact = renderToStaticMarkup(createElement(NotificationSection));
   const compactToggle = fishingToggle(compact);
   expect(compactToggle).toBeDefined();
-  expect(compactToggle).toContain('aria-pressed="true"');
+  expect(compactToggle).toContain('aria-checked="true"');
   expect(compactToggle).not.toContain('disabled=""');
   expect(activeDetailLabel(compact)).toBe('notificationReport.detailCompact');
   expect(compact).not.toContain('<select');
@@ -58,7 +58,7 @@ it('keeps fishing statistics enabled in both detail modes', () => {
   const detailed = renderToStaticMarkup(createElement(NotificationSection));
   const detailedToggle = fishingToggle(detailed);
   expect(detailedToggle).toBeDefined();
-  expect(detailedToggle).toContain('aria-pressed="true"');
+  expect(detailedToggle).toContain('aria-checked="true"');
   expect(detailedToggle).not.toContain('disabled=""');
   expect(activeDetailLabel(detailed)).toBe('notificationReport.detailDetailed');
 });

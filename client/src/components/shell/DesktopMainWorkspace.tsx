@@ -860,8 +860,13 @@ export function DesktopMainWorkspace() {
                             onChange={(e) => setEditName(e.target.value)}
                             onBlur={handleSaveRename}
                             onKeyDown={(e) => {
+                              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                               if (e.key === 'Enter') handleSaveRename();
-                              if (e.key === 'Escape') setEditingId(null);
+                              if (e.key === 'Escape') {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                setEditingId(null);
+                              }
                             }}
                             className="w-28 h-6 px-1.5 text-xs rounded-[4px] border border-accent bg-bg-elevated text-text-primary focus:outline-none"
                           />
@@ -1429,8 +1434,13 @@ export function DesktopMainWorkspace() {
                             autoFocus
                             onChange={(e) => setEditName(e.target.value)}
                             onKeyDown={(e) => {
+                              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                               if (e.key === 'Enter') handleSaveRename();
-                              if (e.key === 'Escape') setEditingId(null);
+                              if (e.key === 'Escape') {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                setEditingId(null);
+                              }
                             }}
                             className="flex-1 min-w-0 h-8 px-2 text-[13px] rounded-[6px] border border-accent bg-bg-elevated text-text-primary focus:outline-none"
                           />
