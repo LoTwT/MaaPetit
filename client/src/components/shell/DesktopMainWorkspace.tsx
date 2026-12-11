@@ -18,13 +18,11 @@ import {
   ChevronDown,
   ClipboardCopy,
   ClipboardPaste,
-  Clock,
   Copy,
   Download,
   FileText,
   History,
   Minus,
-  MoreHorizontal,
   Pencil,
   Plus,
   X,
@@ -149,7 +147,6 @@ export function DesktopMainWorkspace() {
     logsOpen,
     setLogsOpen,
     toggleLogs,
-    setMobileScheduleSheetOpen,
   } = useShell();
 
   const {
@@ -231,7 +228,7 @@ export function DesktopMainWorkspace() {
   const [showRecentlyClosed, setShowRecentlyClosed] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editName, setEditName] = useState('');
-  const [mobileFlowSheetMode, setMobileFlowSheetMode] = useState<'flows' | 'more' | null>(null);
+  const [mobileFlowSheetOpen, setMobileFlowSheetOpen] = useState(false);
   const [closeConfirm, setCloseConfirm] = useState<CloseConfirmData>(null);
   const { state: menuState, show: showMenu, hide: hideMenu } = useContextMenu();
 
@@ -239,7 +236,7 @@ export function DesktopMainWorkspace() {
   useEffect(() => {
     setAddFlowOpen(false);
     setQuickPickOpen(false);
-    setMobileFlowSheetMode(null);
+    setMobileFlowSheetOpen(false);
     setEditingId(null);
     hideMenu();
   }, [isMobile, hideMenu]);
@@ -806,10 +803,10 @@ export function DesktopMainWorkspace() {
               <button
                 type="button"
                 data-testid="mobile-flow-picker"
-                onClick={() => setMobileFlowSheetMode('flows')}
-                aria-expanded={mobileFlowSheetMode === 'flows'}
+                onClick={() => setMobileFlowSheetOpen(true)}
+                aria-expanded={mobileFlowSheetOpen}
                 aria-label={t('redesign.nav.instances', '切换自动流')}
-                className="h-9 px-2.5 rounded-[8px] border border-border bg-bg-panel text-[13px] font-semibold text-text-primary inline-flex items-center gap-1.5 min-w-0 max-w-[184px] hover:bg-bg-hover transition-colors"
+                className="h-8 px-2.5 rounded-[8px] border border-border bg-bg-panel text-[13px] font-semibold text-text-primary inline-flex items-center gap-1.5 min-w-0 max-w-full hover:bg-bg-hover transition-colors"
               >
                 {activeInstance.isRunning && (
                   <span className="w-2 h-2 rounded-full bg-accent task-running-indicator shrink-0" />
@@ -930,20 +927,24 @@ export function DesktopMainWorkspace() {
           )}
         </div>
 
-        {/* Right Header Cluster: Desktop [+ 新建自动流] [↺ 最近关闭] | Progress + Schedule + Start/Stop; Mobile [⋯] + [Start/Stop] */}
-        <div className="mp-page-header-right">
+        {/* Right Header Cluster: Desktop [+ 新建自动流] [↺ 最近关闭] | Progress + Schedule + Start/Stop; Mobile [↺] + [⏰] + [Start/Stop] */}
+        <div className={clsx('mp-page-header-right', isMobile && '!gap-1.5')}>
           {isMobile ? (
-            hasFlows && (
+            recentlyClosed.length > 0 && (
               <button
+                ref={recentBtnRef}
                 type="button"
-                data-testid="mobile-workspace-more"
-                onClick={() => setMobileFlowSheetMode('more')}
-                aria-expanded={mobileFlowSheetMode === 'more'}
-                aria-label={t('redesign.mobile.moreActions', '更多操作')}
-                title={t('redesign.mobile.moreActions', '更多操作')}
-                className="w-9 h-9 rounded-[8px] border border-border-strong bg-bg-elevated text-text-secondary hover:bg-bg-hover hover:text-text-primary inline-flex items-center justify-center shrink-0 shadow-[var(--mp-shadow-ctrl)] transition-colors"
+                data-testid="mobile-recently-closed"
+                onClick={() => setShowRecentlyClosed((v) => !v)}
+                aria-expanded={showRecentlyClosed}
+                aria-label={t('recentlyClosed.title', '最近关闭')}
+                title={t('recentlyClosed.title', '最近关闭')}
+                className={clsx(
+                  'mp-icon-btn relative',
+                  showRecentlyClosed && '!border-accent !bg-[var(--mp-accent-soft)] !text-accent',
+                )}
               >
-                <MoreHorizontal className="w-4 h-4" />
+                <History className="w-3.5 h-3.5" />
               </button>
             )
           ) : (
@@ -1022,10 +1023,10 @@ export function DesktopMainWorkspace() {
             </>
           )}
 
-          {/* Portal destination for persistent desktop Toolbar header actions (Desktop: Schedule + Start/Stop; Mobile: Start/Stop) */}
+          {/* Portal destination for persistent desktop Toolbar header actions (Desktop: Schedule + Start/Stop; Mobile: Compact Schedule + Start/Stop) */}
           <div
             ref={setToolbarSlotEl}
-            className={clsx('inline-flex items-center gap-2 shrink-0', !hasFlows && 'hidden')}
+            className={clsx('inline-flex items-center gap-1.5 md:gap-2 shrink-0', !hasFlows && 'hidden')}
           />
         </div>
       </header>
@@ -1051,7 +1052,6 @@ export function DesktopMainWorkspace() {
           </div>
           {isRunning && runProgress ? (
             <div className="inline-flex items-center gap-1.5 text-xs text-text-secondary tabular-nums min-w-0">
-              <span className="w-1.5 h-1.5 rounded-full bg-accent task-running-indicator shrink-0" />
               <span className="font-semibold text-accent shrink-0">
                 {runProgress.currentIndex}/{runProgress.total}
               </span>
@@ -1148,9 +1148,11 @@ export function DesktopMainWorkspace() {
                   <span className="tabular-nums text-[12.5px] text-text-secondary truncate">
                     {enabledCount}/{tasks.length} 已选 · 按顺序执行
                   </span>
-                  <span className="tabular-nums text-[12px] text-text-muted shrink-0">
-                    已完成 {runProgress.completed}/{runProgress.total}
-                  </span>
+                  {!isMobile && (
+                    <span className="tabular-nums text-[12px] text-text-muted shrink-0">
+                      已完成 {runProgress.completed}/{runProgress.total}
+                    </span>
+                  )}
                 </>
               ) : (
                 <>
@@ -1389,23 +1391,19 @@ export function DesktopMainWorkspace() {
           document.body,
         )}
 
-      {/* Mobile Flow Switcher & Header Overflow Bottom Sheet */}
-      {isMobile && mobileFlowSheetMode !== null && (
+      {/* Mobile Flow Switcher & Management Bottom Sheet */}
+      {isMobile && mobileFlowSheetOpen && (
         <MobileSheet
           open
           onClose={() => {
-            setMobileFlowSheetMode(null);
+            setMobileFlowSheetOpen(false);
             setEditingId(null);
           }}
-          title={
-            mobileFlowSheetMode === 'flows'
-              ? t('redesign.nav.instances', '切换与管理自动流')
-              : t('redesign.mobile.moreActions', '新建与更多操作')
-          }
+          title={t('redesign.nav.instances', '切换与管理自动流')}
           maxHeight="80dvh"
         >
           <div className="divide-y divide-border">
-            {mobileFlowSheetMode === 'flows' && hasFlows && (
+            {hasFlows && (
               <div className="p-3 space-y-1">
                 <div className="px-2 pb-1 text-xs font-semibold text-text-muted">
                   {t('redesign.mobile.currentFlowsHint', '当前自动流（点击切换）')}
@@ -1450,7 +1448,7 @@ export function DesktopMainWorkspace() {
                             type="button"
                             onClick={() => {
                               setActiveInstance(inst.id);
-                              setMobileFlowSheetMode(null);
+                              setMobileFlowSheetOpen(false);
                             }}
                             className="flex-1 min-w-0 flex items-center gap-2 text-left text-[13px]"
                           >
@@ -1488,7 +1486,7 @@ export function DesktopMainWorkspace() {
                                 type="button"
                                 aria-label={t('common.close')}
                                 onClick={() => {
-                                  setMobileFlowSheetMode(null);
+                                  setMobileFlowSheetOpen(false);
                                   handleRequestCloseInstances([inst.id], inst.name);
                                 }}
                                 className="w-7 h-7 rounded-[6px] inline-flex items-center justify-center text-text-muted hover:bg-error/10 hover:text-error"
@@ -1524,7 +1522,7 @@ export function DesktopMainWorkspace() {
                         type="button"
                         onClick={() => {
                           duplicateInstance(activeInstance.id);
-                          setMobileFlowSheetMode(null);
+                          setMobileFlowSheetOpen(false);
                         }}
                         className="w-full h-10 px-2.5 rounded-[8px] flex items-center gap-2.5 text-[13px] font-medium text-text-primary hover:bg-bg-hover text-left"
                       >
@@ -1557,7 +1555,7 @@ export function DesktopMainWorkspace() {
                         type="button"
                         disabled={exportDisabled}
                         onClick={() => {
-                          setMobileFlowSheetMode(null);
+                          setMobileFlowSheetOpen(false);
                           handleExportFlowToClipboard(activeInstance);
                         }}
                         className="w-full h-10 px-2.5 rounded-[8px] flex items-center gap-2.5 text-[13px] font-medium text-text-primary hover:bg-bg-hover disabled:opacity-45 disabled:cursor-not-allowed text-left"
@@ -1569,7 +1567,7 @@ export function DesktopMainWorkspace() {
                         type="button"
                         disabled={exportDisabled}
                         onClick={() => {
-                          setMobileFlowSheetMode(null);
+                          setMobileFlowSheetOpen(false);
                           handleExportFlowToFile(activeInstance);
                         }}
                         className="w-full h-10 px-2.5 rounded-[8px] flex items-center gap-2.5 text-[13px] font-medium text-text-primary hover:bg-bg-hover disabled:opacity-45 disabled:cursor-not-allowed text-left"
@@ -1583,40 +1581,6 @@ export function DesktopMainWorkspace() {
               </div>
             )}
 
-            {/* Quick schedule & recently closed */}
-            <div className="p-3 space-y-1">
-              <div className="px-2 pb-1 text-xs font-semibold text-text-muted">
-                {t('redesign.mobile.toolsAndManage', '工具与管理')}
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  setMobileFlowSheetMode(null);
-                  setMobileScheduleSheetOpen(true);
-                }}
-                className="w-full h-10 px-2.5 rounded-[8px] flex items-center gap-2.5 text-[13px] font-medium text-text-primary hover:bg-bg-hover text-left"
-              >
-                <Clock className="w-4 h-4 text-text-secondary shrink-0" />
-                <span>{t('schedule.title', '定时任务')}</span>
-              </button>
-              {recentlyClosed.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMobileFlowSheetMode(null);
-                    setShowRecentlyClosed(true);
-                  }}
-                  className="w-full h-10 px-2.5 rounded-[8px] flex items-center justify-between gap-2 text-[13px] font-medium text-text-primary hover:bg-bg-hover text-left"
-                >
-                  <span className="inline-flex items-center gap-2.5">
-                    <History className="w-4 h-4 text-text-secondary shrink-0" />
-                    <span>{t('recentlyClosed.title', '最近关闭')}</span>
-                  </span>
-                  <span className="text-xs text-text-muted tabular-nums">{recentlyClosed.length} 项</span>
-                </button>
-              )}
-            </div>
-
             {/* Create new flow (blank / presets / import) */}
             <div className="p-3 space-y-1">
               <div className="px-2 pb-1 text-xs font-semibold text-text-muted">
@@ -1625,7 +1589,7 @@ export function DesktopMainWorkspace() {
               <button
                 type="button"
                 onClick={() => {
-                  setMobileFlowSheetMode(null);
+                  setMobileFlowSheetOpen(false);
                   handleCreateBlankFlow();
                 }}
                 className="w-full h-10 px-2.5 rounded-[8px] flex items-center gap-2.5 text-[13px] font-semibold text-accent hover:bg-bg-hover text-left"
@@ -1640,7 +1604,7 @@ export function DesktopMainWorkspace() {
                     key={preset.name}
                     type="button"
                     onClick={() => {
-                      setMobileFlowSheetMode(null);
+                      setMobileFlowSheetOpen(false);
                       handleCreateFromPreset(preset.name, label);
                     }}
                     className="w-full h-10 px-2.5 rounded-[8px] flex items-center justify-between gap-2 text-[13px] text-text-primary hover:bg-bg-hover text-left"
@@ -1663,7 +1627,7 @@ export function DesktopMainWorkspace() {
               <button
                 type="button"
                 onClick={() => {
-                  setMobileFlowSheetMode(null);
+                  setMobileFlowSheetOpen(false);
                   void handleImportNewFlow('clipboard');
                 }}
                 className="w-full h-10 px-2.5 rounded-[8px] flex items-center gap-2.5 text-[13px] text-text-primary hover:bg-bg-hover text-left"
@@ -1674,7 +1638,7 @@ export function DesktopMainWorkspace() {
               <button
                 type="button"
                 onClick={() => {
-                  setMobileFlowSheetMode(null);
+                  setMobileFlowSheetOpen(false);
                   void handleImportNewFlow('file');
                 }}
                 className="w-full h-10 px-2.5 rounded-[8px] flex items-center gap-2.5 text-[13px] text-text-primary hover:bg-bg-hover text-left"

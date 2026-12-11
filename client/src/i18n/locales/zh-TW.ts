@@ -2177,6 +2177,9 @@ export default {
       toolsAndManage: '工具與管理',
       taskActions: '任務操作',
       moreActions: '更多操作',
+      refreshStats: '重新整理統計',
+      statsActions: '統計操作',
+      autoSaveShort: '自動儲存',
     },
   },
 };

@@ -2,6 +2,9 @@ import * as React from 'react';
 import type { Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MobileSheet } from '@/components/shell/MobileSheet';
+import { useDropdownPosition } from '@/components/ui/SelectDropdown';
+import { SwitchButton } from '@/components/FormControls';
+import { ScheduleButton } from '@/components/toolbar/ScheduleButton';
 import cn from '@/i18n/locales/zh-CN';
 import tw from '@/i18n/locales/zh-TW';
 import en from '@/i18n/locales/en-US';
@@ -27,6 +30,7 @@ beforeEach(async () => {
   vi.stubGlobal('window', dom.document.defaultView);
   vi.stubGlobal('requestAnimationFrame', dom.scheduleFrame);
   vi.stubGlobal('cancelAnimationFrame', dom.cancelFrame);
+  vi.stubGlobal('getComputedStyle', () => ({ getPropertyValue: () => '0px' }));
   const container = dom.document.body.appendChild(dom.document.createElement('div'));
   const { createRoot } = await import('react-dom/client');
   root = createRoot(container as unknown as HTMLElement);
@@ -163,6 +167,121 @@ describe('MobileSheet modal focus stack, a11y, and gesture safety', () => {
 
     expect(onSheetClose).toHaveBeenCalledTimes(1);
     expect(onRowSelect).toHaveBeenCalledTimes(0);
+  });
+
+  it('ignores Escape during IME composition in useDropdownPosition and closes once composition ends', async () => {
+    const onClose = vi.fn();
+
+    function DropdownHarness() {
+      const triggerRef = React.useRef<HTMLButtonElement>(null);
+      const menuRef = React.useRef<HTMLDivElement>(null);
+      useDropdownPosition({
+        open: true,
+        triggerRef,
+        menuRef,
+        onClose,
+      });
+      return React.createElement(
+        React.Fragment,
+        null,
+        React.createElement(
+          'button',
+          {
+            ref: (node: HTMLButtonElement | null) => {
+              if (node && typeof node.getBoundingClientRect !== 'function') {
+                const stub = node as unknown as {
+                  getBoundingClientRect: () => DOMRect;
+                  closest: () => null;
+                };
+                stub.getBoundingClientRect = () =>
+                  ({ top: 100, bottom: 132, left: 20, right: 160, width: 140, height: 32 }) as DOMRect;
+                stub.closest = () => null;
+              }
+              triggerRef.current = node;
+            },
+            type: 'button',
+          },
+          'Trigger',
+        ),
+        React.createElement('div', { ref: menuRef }, 'Menu'),
+      );
+    }
+
+    await render(React.createElement(DropdownHarness));
+
+    await React.act(async () => {
+      dom.document.dispatchEvent({
+        type: 'keydown',
+        key: 'Escape',
+        isComposing: true,
+        keyCode: 229,
+        defaultPrevented: false,
+        preventDefault() {
+          this.defaultPrevented = true;
+        },
+        stopPropagation() {},
+      });
+    });
+    expect(onClose).toHaveBeenCalledTimes(0);
+
+    await React.act(async () => {
+      dom.document.dispatchEvent({
+        type: 'keydown',
+        key: 'Escape',
+        isComposing: false,
+        keyCode: 27,
+        defaultPrevented: false,
+        preventDefault() {
+          this.defaultPrevented = true;
+        },
+        stopPropagation() {},
+      });
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('exposes switch semantics on SwitchButton and preserves desktop ScheduleButton accessible name', async () => {
+    await render(
+      React.createElement(
+        React.Fragment,
+        null,
+        React.createElement(SwitchButton, {
+          value: true,
+          ariaLabel: '定时任务',
+          onChange: vi.fn(),
+        }),
+        React.createElement(ScheduleButton, {
+          desktopHeaderMode: true,
+          enabledCount: 2,
+          nextScheduleLabel: '08:30',
+          scheduleExecution: null,
+          showPanel: false,
+          onToggle: vi.fn(),
+        }),
+        React.createElement(ScheduleButton, {
+          desktopHeaderMode: true,
+          compactIconOnly: true,
+          enabledCount: 2,
+          nextScheduleLabel: '08:30',
+          scheduleExecution: null,
+          showPanel: false,
+          onToggle: vi.fn(),
+        }),
+      ),
+    );
+
+    const switchEl = dom.document.body.elements('button').find((el) => el.getAttribute('role') === 'switch');
+    expect(switchEl?.getAttribute('aria-checked')).toBe('true');
+    expect(switchEl?.getAttribute('aria-label')).toBe('定时任务');
+
+    const triggers = dom.document.body
+      .elements('button')
+      .filter((el) => el.getAttribute('data-schedule-trigger') === 'true');
+    expect(triggers).toHaveLength(2);
+    expect(triggers[0].getAttribute('aria-label')).toBeNull();
+    expect(triggers[0].textContent).toContain('08:30');
+    expect(triggers[1].getAttribute('aria-label')).toContain('08:30');
+    expect(triggers[1].getAttribute('aria-label')).toContain('(2)');
   });
 
   it('defines all redesign.mobile keys across all 5 locales', () => {

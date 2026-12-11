@@ -2154,29 +2154,39 @@ export function TaskDetailPanel({
           </div>
         )}
 
-        {/* Artideck 02b live running telemetry strip between hairlines */}
+        {/* Artideck 02b live running telemetry strip between hairlines (Mobile deduplicates progress/elapsed already in subbar) */}
         {isInstanceRunning && runProgress && (
-          <div className="grid grid-cols-2 @[440px]:grid-cols-3 gap-4 py-3.5 border-y border-border">
-            <div className="min-w-0">
+          isMobile ? (
+            <div className="py-2.5 border-y border-border min-w-0">
               <div className="text-[12px] text-text-muted">当前环节</div>
               <div className="text-[14px] font-semibold text-text-primary truncate mt-1">
                 {latestLogMessage ||
                   (taskRunStatus !== 'idle' ? t(`taskItem.status.${taskRunStatus}`) : displayName)}
               </div>
             </div>
-            <div className="min-w-0">
-              <div className="text-[12px] text-text-muted">队列进度</div>
-              <div className="text-[15px] font-semibold text-text-primary tabular-nums mt-1">
-                第 {runProgress.currentIndex} / {runProgress.total} 项
+          ) : (
+            <div className="grid grid-cols-2 @[440px]:grid-cols-3 gap-4 py-3.5 border-y border-border">
+              <div className="min-w-0">
+                <div className="text-[12px] text-text-muted">当前环节</div>
+                <div className="text-[14px] font-semibold text-text-primary truncate mt-1">
+                  {latestLogMessage ||
+                    (taskRunStatus !== 'idle' ? t(`taskItem.status.${taskRunStatus}`) : displayName)}
+                </div>
+              </div>
+              <div className="min-w-0">
+                <div className="text-[12px] text-text-muted">队列进度</div>
+                <div className="text-[15px] font-semibold text-text-primary tabular-nums mt-1">
+                  第 {runProgress.currentIndex} / {runProgress.total} 项
+                </div>
+              </div>
+              <div className="min-w-0">
+                <div className="text-[12px] text-text-muted">已运行时长</div>
+                <div className="text-[15px] font-semibold font-mono text-text-primary tabular-nums mt-1">
+                  {elapsedLabel}
+                </div>
               </div>
             </div>
-            <div className="min-w-0">
-              <div className="text-[12px] text-text-muted">已运行时长</div>
-              <div className="text-[15px] font-semibold font-mono text-text-primary tabular-nums mt-1">
-                {elapsedLabel}
-              </div>
-            </div>
-          </div>
+          )
         )}
 
         {isIncompatible && (

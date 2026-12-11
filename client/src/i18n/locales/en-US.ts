@@ -2253,6 +2253,9 @@ export default {
       toolsAndManage: 'Tools & Management',
       taskActions: 'Task actions',
       moreActions: 'More actions',
+      refreshStats: 'Refresh stats',
+      statsActions: 'Statistics actions',
+      autoSaveShort: 'Auto-save',
     },
   },
 };

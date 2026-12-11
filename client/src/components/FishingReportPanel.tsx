@@ -1031,7 +1031,7 @@ export function FishingReportPanel({
           <section className="mp-card flex flex-col min-h-0">
             <div className="mp-card-head flex-wrap">
               <h2 className="mp-card-title">{selectedDay} · 渔获明细</h2>
-              <div className="mp-segmented flex-wrap">
+              <div className="mp-segmented w-full sm:w-auto max-w-full overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden !gap-0.5 sm:!gap-[2px]">
                 {(
                   [
                     ['all', '全部'],
@@ -1045,7 +1045,10 @@ export function FishingReportPanel({
                     key={key}
                     type="button"
                     onClick={() => setModeFilter(key)}
-                    className={clsx('mp-seg-item', modeFilter === key && 'active')}
+                    className={clsx(
+                      'mp-seg-item flex-1 sm:flex-none !px-1.5 sm:!px-2.5',
+                      modeFilter === key && 'active',
+                    )}
                   >
                     {label}
                   </button>

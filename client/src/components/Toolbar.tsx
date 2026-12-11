@@ -44,7 +44,6 @@ import {
 } from '@/types/pretasks';
 import type { TaskConfig, ControllerConfig } from '@/types/maa';
 import { useIsMobile } from '@/hooks/useIsMobile';
-import { useOptionalShell } from './shell/ShellContext';
 import { normalizeAgentConfigs } from '@/types/interface';
 import {
   buildDesktopWindowControllerConfig,
@@ -249,22 +248,16 @@ export function Toolbar({
   const [showSchedulePanel, setShowSchedulePanel] = useState(false);
   const [showSchedulePopover, setShowSchedulePopover] = useState(false);
   const isMobile = useIsMobile();
-  const shell = useOptionalShell();
-  const schedulePopoverVisible =
-    showSchedulePopover || Boolean(isMobile && shell?.mobileScheduleSheetOpen);
-  const setMobileScheduleSheetOpen = shell?.setMobileScheduleSheetOpen;
   const prevIsMobileRef = useRef(isMobile);
   const closeSchedulePopover = useCallback(() => {
     setShowSchedulePopover(false);
-    setMobileScheduleSheetOpen?.(false);
-  }, [setMobileScheduleSheetOpen]);
+  }, []);
 
   useEffect(() => {
     if (prevIsMobileRef.current === isMobile) return;
     prevIsMobileRef.current = isMobile;
     setShowSchedulePopover(false);
-    setMobileScheduleSheetOpen?.(false);
-  }, [isMobile, setMobileScheduleSheetOpen]);
+  }, [isMobile]);
   const scheduleAnchorRef = useRef<HTMLDivElement>(null);
   const [editingSchedulePolicyId, setEditingSchedulePolicyId] = useState<string | 'new' | null>(null);
 
@@ -1877,6 +1870,14 @@ export function Toolbar({
     [enabledPolicies, scheduleClockTick],
   );
 
+  const startStopLabel = isStopping
+    ? t('taskList.stoppingTasks')
+    : isStartStopRunning
+      ? t('taskList.stopTasks')
+      : isStarting
+        ? getStartButtonText()
+        : t('taskList.startTasks');
+
   const startStopButton = (
     <button
       type="button"
@@ -1885,7 +1886,10 @@ export function Toolbar({
       disabled={isDisabled || isStopping || (isStarting && !isStartStopRunning)}
       className={clsx(
         desktopHeaderMode
-          ? 'mp-btn mp-btn-sm whitespace-nowrap shrink-0'
+          ? clsx(
+              'mp-btn mp-btn-sm whitespace-nowrap shrink-0',
+              isMobile && 'max-w-[116px] overflow-hidden',
+            )
           : 'flex items-center gap-1.5 px-3.5 h-9 rounded-[8px] text-sm font-semibold whitespace-nowrap shrink-0 transition-all',
         isStopping
           ? '!bg-warning !text-white !border-transparent'
@@ -1899,45 +1903,36 @@ export function Toolbar({
                   : 'bg-bg-active text-text-tertiary cursor-not-allowed'
                 : 'mp-btn-primary',
       )}
-      title={getButtonTitle()}
+      title={getButtonTitle() ?? (isMobile ? startStopLabel : undefined)}
     >
       {isStopping ? (
-        <>
-          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-          <span>{t('taskList.stoppingTasks')}</span>
-        </>
+        <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin" />
       ) : isStartStopRunning ? (
-        <>
-          <StopCircle className="w-3.5 h-3.5" />
-          <span>{t('taskList.stopTasks')}</span>
-        </>
+        <StopCircle className="w-3.5 h-3.5 shrink-0" />
       ) : isStarting ? (
-        <>
-          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-          <span>{getStartButtonText()}</span>
-        </>
+        <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin" />
       ) : (
-        <>
-          <Play className="w-3.5 h-3.5" />
-          <span>{t('taskList.startTasks')}</span>
-        </>
+        <Play className="w-3.5 h-3.5 shrink-0" />
       )}
+      <span className={clsx(desktopHeaderMode && isMobile && 'truncate min-w-0')}>
+        {startStopLabel}
+      </span>
     </button>
   );
 
   const barContent = desktopHeaderMode ? (
-    <div className={clsx('inline-flex items-center gap-2 shrink-0', className)}>
-      {!isMobile && (
+    <div className={clsx('inline-flex items-center gap-1.5 md:gap-2 shrink-0', className)}>
+      {!isMobile ? (
         <div ref={scheduleAnchorRef} className="relative">
           <ScheduleButton
             desktopHeaderMode
             nextScheduleLabel={nextScheduleLabel}
             enabledCount={enabledPolicies.length}
             scheduleExecution={instance ? scheduleExecutions[instance.id] : null}
-            showPanel={schedulePopoverVisible || showSchedulePanel}
+            showPanel={showSchedulePopover || showSchedulePanel}
             onToggle={() => setShowSchedulePopover((v) => !v)}
           />
-          {schedulePopoverVisible && instance && (
+          {showSchedulePopover && instance && (
             <ScheduleQuickPopover
               instanceId={instance.id}
               anchorRef={scheduleAnchorRef}
@@ -1955,6 +1950,16 @@ export function Toolbar({
             />
           )}
         </div>
+      ) : (
+        <ScheduleButton
+          desktopHeaderMode
+          compactIconOnly
+          nextScheduleLabel={nextScheduleLabel}
+          enabledCount={enabledPolicies.length}
+          scheduleExecution={instance ? scheduleExecutions[instance.id] : null}
+          showPanel={showSchedulePopover || showSchedulePanel}
+          onToggle={() => setShowSchedulePopover((v) => !v)}
+        />
       )}
       {startStopButton}
     </div>
@@ -2044,8 +2049,8 @@ export function Toolbar({
 
   const modals = (
     <>
-      {/* Mobile schedule quick sheet bridged from mobile workspace overflow menu */}
-      {desktopHeaderMode && isMobile && schedulePopoverVisible && instance && (
+      {/* Mobile schedule quick sheet opened from compact mobile header ScheduleButton */}
+      {desktopHeaderMode && isMobile && showSchedulePopover && instance && (
         <ScheduleQuickPopover
           instanceId={instance.id}
           onClose={closeSchedulePopover}

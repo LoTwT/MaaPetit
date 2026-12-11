@@ -207,12 +207,12 @@ export function DesktopSidebar() {
         >
           {/* Drawer header */}
           <div className="h-[52px] shrink-0 px-3 border-b border-border-chrome flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2 min-w-0">
+            <div className="pl-2 flex items-center gap-2 min-w-0">
               <img
-                src={GAME_ICONS.footprint}
+                src="/favicon.png"
                 alt=""
                 aria-hidden="true"
-                className="w-5 h-5 shrink-0 object-contain"
+                className="w-[18px] h-[18px] rounded-[4px] shrink-0 object-cover select-none"
               />
               <span className="text-[14px] font-semibold text-text-primary truncate">MaaPetit</span>
             </div>

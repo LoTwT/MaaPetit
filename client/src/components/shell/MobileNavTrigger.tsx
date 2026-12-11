@@ -1,8 +1,6 @@
-import { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Menu } from 'lucide-react';
 import clsx from 'clsx';
-import { useAppStore } from '@/stores/appStore';
 import { useIsMobile } from '@/hooks/useIsMobile';
 import { useOptionalShell } from './ShellContext';
 
@@ -18,12 +16,6 @@ export function MobileNavTrigger({ className }: MobileNavTriggerProps) {
   const { t } = useTranslation();
   const isMobile = useIsMobile();
   const shell = useOptionalShell();
-  const instances = useAppStore((s) => s.instances);
-
-  const hasRunning = useMemo(
-    () => instances.some((inst) => inst.isRunning),
-    [instances],
-  );
 
   if (!isMobile || !shell) return null;
 
@@ -43,12 +35,6 @@ export function MobileNavTrigger({ className }: MobileNavTriggerProps) {
       )}
     >
       <Menu className="w-[18px] h-[18px]" strokeWidth={1.9} />
-      {hasRunning && (
-        <span
-          aria-hidden="true"
-          className="absolute top-1.5 right-1.5 w-[7px] h-[7px] rounded-full bg-accent ring-2 ring-bg-elevated task-running-indicator"
-        />
-      )}
     </button>
   );
 }

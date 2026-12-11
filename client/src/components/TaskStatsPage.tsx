@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import clsx from 'clsx';
@@ -88,6 +89,7 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
   const [speciesQuery, setSpeciesQuery] = useState('');
   const [speciesSort, setSpeciesSort] = useState<'count' | 'rarity' | 'recent'>('count');
   const [speciesRarityFilter, setSpeciesRarityFilter] = useState<SpeciesRarityFilter>('all');
+  const { t } = useTranslation();
   const isMobile = useIsMobile();
   const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
 
@@ -470,8 +472,8 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
                 type="button"
                 onClick={() => void loadStats()}
                 disabled={loading}
-                aria-label="刷新统计"
-                title="刷新统计"
+                aria-label={t('redesign.mobile.refreshStats', '刷新统计')}
+                title={t('redesign.mobile.refreshStats', '刷新统计')}
                 className="w-9 h-9 rounded-[8px] border border-border-strong bg-bg-elevated text-text-secondary hover:bg-bg-hover hover:text-text-primary inline-flex items-center justify-center shrink-0 shadow-[var(--mp-shadow-ctrl)] transition-colors disabled:opacity-50"
               >
                 <RefreshCw className={clsx('w-4 h-4', loading && 'animate-spin')} />
@@ -479,8 +481,8 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
               <button
                 type="button"
                 onClick={() => setMobileMoreOpen(true)}
-                aria-label="更多操作"
-                title="更多操作"
+                aria-label={t('redesign.mobile.moreActions', '更多操作')}
+                title={t('redesign.mobile.moreActions', '更多操作')}
                 className="w-9 h-9 rounded-[8px] border border-border-strong bg-bg-elevated text-text-secondary hover:bg-bg-hover hover:text-text-primary inline-flex items-center justify-center shrink-0 shadow-[var(--mp-shadow-ctrl)] transition-colors"
               >
                 <MoreHorizontal className="w-4 h-4" />
@@ -664,7 +666,11 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
 
       {/* Mobile Overflow Sheet */}
       {isMobile && mobileMoreOpen && (
-        <MobileSheet open onClose={() => setMobileMoreOpen(false)} title="统计操作">
+        <MobileSheet
+          open
+          onClose={() => setMobileMoreOpen(false)}
+          title={t('redesign.mobile.statsActions', '统计操作')}
+        >
           <div className="divide-y divide-border py-1">
             {activeTab === 'daily' && (
               <button
@@ -680,18 +686,6 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
                 <span>导出本地钓鱼统计 JSON</span>
               </button>
             )}
-            <button
-              type="button"
-              disabled={loading}
-              onClick={() => {
-                setMobileMoreOpen(false);
-                void loadStats();
-              }}
-              className="w-full h-11 px-4 flex items-center gap-3 text-[13px] font-medium text-text-primary hover:bg-bg-hover disabled:opacity-45 text-left"
-            >
-              <RefreshCw className={clsx('w-4 h-4 text-text-secondary shrink-0', loading && 'animate-spin')} />
-              <span>刷新统计</span>
-            </button>
             <button
               type="button"
               disabled={clearing || !availableDayKeys.length || data?.selected_key !== activeAccountKey}

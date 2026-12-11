@@ -2202,6 +2202,9 @@ export default {
       toolsAndManage: '도구 및 관리',
       taskActions: '작업 메뉴',
       moreActions: '더 보기',
+      refreshStats: '통계 새로고침',
+      statsActions: '통계 작업',
+      autoSaveShort: '자동 저장',
     },
   },
 };

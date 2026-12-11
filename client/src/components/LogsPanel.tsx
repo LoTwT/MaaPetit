@@ -384,6 +384,15 @@ export function LogsPanel({
             aria-expanded={drawerOpen}
             className="flex-1 min-w-0 h-full flex items-center gap-2 text-left hover:text-text-primary transition-colors"
           >
+            {isMobile && (
+              <ChevronUp
+                className={clsx(
+                  'w-4 h-4 text-text-secondary shrink-0 transition-transform duration-150',
+                  drawerOpen && 'rotate-180',
+                )}
+                aria-hidden="true"
+              />
+            )}
             <span className="text-xs font-semibold text-text-primary shrink-0">
               {t('logs.title')}
             </span>
@@ -399,20 +408,22 @@ export function LogsPanel({
             )}
           </button>
           <div className="flex items-center gap-1.5 shrink-0">
-            <button
-              type="button"
-              onClick={handleExportLogs}
-              disabled={!isTauri() || (exportModal.show && exportModal.status === 'exporting')}
-              className={clsx(
-                'p-1 rounded-lg transition-colors',
-                !isTauri()
-                  ? 'text-text-muted cursor-not-allowed'
-                  : 'text-text-secondary hover:bg-bg-tertiary hover:text-text-primary',
-              )}
-              title={t('debug.exportLogs')}
-            >
-              <Archive className="w-3.5 h-3.5" />
-            </button>
+            {(!isMobile || isTauri()) && (
+              <button
+                type="button"
+                onClick={handleExportLogs}
+                disabled={!isTauri() || (exportModal.show && exportModal.status === 'exporting')}
+                className={clsx(
+                  'p-1 rounded-lg transition-colors',
+                  !isTauri()
+                    ? 'text-text-muted cursor-not-allowed'
+                    : 'text-text-secondary hover:bg-bg-tertiary hover:text-text-primary',
+                )}
+                title={t('debug.exportLogs')}
+              >
+                <Archive className="w-3.5 h-3.5" />
+              </button>
+            )}
             <button
               type="button"
               onClick={handleClear}
@@ -427,15 +438,17 @@ export function LogsPanel({
             >
               <Eraser className="w-3.5 h-3.5" />
             </button>
-            <button
-              type="button"
-              onClick={onToggleDrawer}
-              aria-label={drawerOpen ? t('redesign.task.collapseLogs') : t('redesign.task.expandLogs')}
-              title={drawerOpen ? t('redesign.task.collapseLogs') : t('redesign.task.expandLogs')}
-              className="p-1 rounded-lg text-text-secondary hover:bg-bg-tertiary hover:text-text-primary transition-colors"
-            >
-              {drawerOpen ? <ChevronDown className="w-4 h-4" /> : <ChevronUp className="w-4 h-4" />}
-            </button>
+            {!isMobile && (
+              <button
+                type="button"
+                onClick={onToggleDrawer}
+                aria-label={drawerOpen ? t('redesign.task.collapseLogs') : t('redesign.task.expandLogs')}
+                title={drawerOpen ? t('redesign.task.collapseLogs') : t('redesign.task.expandLogs')}
+                className="p-1 rounded-lg text-text-secondary hover:bg-bg-tertiary hover:text-text-primary transition-colors"
+              >
+                {drawerOpen ? <ChevronDown className="w-4 h-4" /> : <ChevronUp className="w-4 h-4" />}
+              </button>
+            )}
           </div>
         </div>
       ) : (

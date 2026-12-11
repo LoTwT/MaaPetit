@@ -57,10 +57,6 @@ export interface ShellContextValue {
   setMobileDrawerOpen: (open: boolean) => void;
   toggleMobileDrawer: () => void;
 
-  /** Mobile (<768px) schedule quick sheet open state bridged to persistent Toolbar host. */
-  mobileScheduleSheetOpen: boolean;
-  setMobileScheduleSheetOpen: (open: boolean) => void;
-
   /** Add-task panel open state shared between Toolbar host and main workspace. */
   showAddTaskPanel: boolean;
   setShowAddTaskPanel: (open: boolean) => void;
@@ -133,7 +129,6 @@ export function ShellProvider({
   const [activeConnectAnchorEl, setActiveConnectAnchorEl] = useState<HTMLElement | null>(null);
   const [sidebarExpandedOverlay, setSidebarExpandedOverlay] = useState(false);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
-  const [mobileScheduleSheetOpen, setMobileScheduleSheetOpen] = useState(false);
 
   const [cropInitialTab, setCropInitialTab] = useState<CropWorkbenchTab>('handbook');
   const [cropJumpSeq, setCropJumpSeq] = useState(0);
@@ -311,8 +306,6 @@ export function ShellProvider({
       mobileDrawerOpen,
       setMobileDrawerOpen,
       toggleMobileDrawer,
-      mobileScheduleSheetOpen,
-      setMobileScheduleSheetOpen,
       showAddTaskPanel,
       setShowAddTaskPanel,
       toggleAddTaskPanel,
@@ -361,7 +354,6 @@ export function ShellProvider({
       sidebarExpandedOverlay,
       mobileDrawerOpen,
       toggleMobileDrawer,
-      mobileScheduleSheetOpen,
       showAddTaskPanel,
       setShowAddTaskPanel,
       toggleAddTaskPanel,

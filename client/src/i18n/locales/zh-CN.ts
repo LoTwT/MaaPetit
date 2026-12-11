@@ -2193,6 +2193,9 @@ export default {
       toolsAndManage: '工具与管理',
       taskActions: '任务操作',
       moreActions: '更多操作',
+      refreshStats: '刷新统计',
+      statsActions: '统计操作',
+      autoSaveShort: '自动保存',
     },
   },
 };

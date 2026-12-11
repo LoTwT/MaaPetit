@@ -2216,6 +2216,9 @@ export default {
       toolsAndManage: 'ツールと管理',
       taskActions: 'タスク操作',
       moreActions: 'その他の操作',
+      refreshStats: '統計を更新',
+      statsActions: '統計操作',
+      autoSaveShort: '自動保存',
     },
   },
 };

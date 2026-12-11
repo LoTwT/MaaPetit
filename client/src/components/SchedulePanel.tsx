@@ -140,6 +140,7 @@ export function ScheduleQuickPopover({
             <div className="shrink-0 pr-2">
               <SwitchButton
                 value={policy.enabled}
+                ariaLabel={policy.name}
                 onChange={(v) => handleTogglePolicy(policy.id, v)}
               />
             </div>
@@ -172,6 +173,7 @@ export function ScheduleQuickPopover({
         headerRight={
           <SwitchButton
             value={anyEnabled}
+            ariaLabel={t('schedule.title')}
             disabled={policies.length === 0}
             onChange={handleToggleAll}
           />
@@ -198,6 +200,7 @@ export function ScheduleQuickPopover({
         <span className="text-[14px] font-semibold text-text-primary">{t('schedule.title')}</span>
         <SwitchButton
           value={anyEnabled}
+          ariaLabel={t('schedule.title')}
           disabled={policies.length === 0}
           onChange={handleToggleAll}
         />

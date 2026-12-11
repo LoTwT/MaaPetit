@@ -22,11 +22,16 @@ interface SwitchButtonProps {
   onChange: (value: boolean) => void;
   disabled?: boolean;
   tabIndex?: number;
+  ariaLabel?: string;
 }
 
-export function SwitchButton({ value, onChange, disabled, tabIndex }: SwitchButtonProps) {
+export function SwitchButton({ value, onChange, disabled, tabIndex, ariaLabel }: SwitchButtonProps) {
   return (
     <button
+      type="button"
+      role="switch"
+      aria-checked={value}
+      aria-label={ariaLabel}
       onClick={() => !disabled && onChange(!value)}
       disabled={disabled}
       tabIndex={tabIndex}
