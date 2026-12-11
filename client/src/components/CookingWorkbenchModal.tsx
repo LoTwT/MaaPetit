@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useModalFocusTrap } from './ui/Modal';
 import { DialogFrame } from './ui/DialogFrame';
+import { MobileNavTrigger } from './shell/MobileNavTrigger';
 import { ConfirmDialog } from './ConfirmDialog';
 import { CookingHandbookDetail } from './handbook/CookingHandbookDetail';
 import { HandbookBack, HandbookLayoutToggle, HandbookMark, HandbookProgressPill, handbookGrid, handbookSelected, type HandbookLayout } from './handbook/HandbookUI';
@@ -625,45 +626,53 @@ export function CookingWorkbenchModal({
         </p>
       )}
       {isPage ? (
-        <header className="mp-page-header">
-          <div className="mp-page-header-left">
-            {backBanner}
-            <div role="tablist" aria-label={t('cookingWorkbench.title')} className="mp-rail">
-              <div className="mp-rail-scroll">
-                {cookingTabs.map((item) => {
-                  const active = tab === item.id;
-                  return (
-                    <button
-                      key={item.id}
-                      type="button"
-                      role="tab"
-                      aria-selected={active}
-                      onClick={() => {
-                        setDetailId(null);
-                        setTab(item.id);
-                      }}
-                      className={clsx('mp-rail-tab', active && 'is-active')}
-                    >
-                      <span>{item.label}</span>
-                      {item.id === 'pantry' && selectedPantry.size > 0 && (
-                        <span className="ml-1 text-xs tabular-nums opacity-75">
-                          ({selectedPantry.size})
-                        </span>
-                      )}
-                    </button>
-                  );
-                })}
+        <>
+          <header className="mp-page-header">
+            <div className="mp-page-header-left">
+              <MobileNavTrigger />
+              {backBanner && <span className="hidden md:inline-flex shrink-0">{backBanner}</span>}
+              <div role="tablist" aria-label={t('cookingWorkbench.title')} className="mp-rail min-w-0">
+                <div className="mp-rail-scroll">
+                  {cookingTabs.map((item) => {
+                    const active = tab === item.id;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={active}
+                        onClick={() => {
+                          setDetailId(null);
+                          setTab(item.id);
+                        }}
+                        className={clsx('mp-rail-tab', active && 'is-active')}
+                      >
+                        <span>{item.label}</span>
+                        {item.id === 'pantry' && selectedPantry.size > 0 && (
+                          <span className="ml-1 text-xs tabular-nums opacity-75">
+                            ({selectedPantry.size})
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
             </div>
-          </div>
-          <div className="mp-page-header-right">
-            <HandbookProgressPill
-              label="食谱收集"
-              current={owned.size}
-              total={totalRecipes}
-            />
-          </div>
-        </header>
+            <div className="mp-page-header-right">
+              <HandbookProgressPill
+                label="食谱收集"
+                current={owned.size}
+                total={totalRecipes}
+              />
+            </div>
+          </header>
+          {backBanner && (
+            <div className="md:hidden shrink-0 h-[34px] px-3 border-b border-[var(--mp-selected-border)] bg-[var(--mp-accent-soft)] flex items-center">
+              {backBanner}
+            </div>
+          )}
+        </>
       ) : (
         <div className="flex flex-wrap items-center justify-between gap-4 border-b border-border bg-bg-secondary px-6 py-4">
           <div className="flex items-center gap-3.5 min-w-0">

@@ -1,5 +1,6 @@
 import { useModalFocusTrap } from './ui/Modal';
 import { DialogFrame } from './ui/DialogFrame';
+import { MobileNavTrigger } from './shell/MobileNavTrigger';
 import { FlowerFormula, FlowerHandbookDetail } from './handbook/FlowerHandbookDetail';
 import { HandbookBack, HandbookCard, HandbookChoice, HandbookLayoutToggle, HandbookMark, HandbookProgressPill, HandbookSearch, HandbookSection,
   handbookSelected, type HandbookLayout, type ProgressFilter } from './handbook/HandbookUI';
@@ -720,40 +721,48 @@ export function FlowerWorkbenchModal({
         </p>
       )}
       {isPage ? (
-        <header className="mp-page-header">
-          <div className="mp-page-header-left">
-            {backBanner}
-            <div role="tablist" aria-label={t('flowerWorkbench.title')} className="mp-rail">
-              <div className="mp-rail-scroll">
-                {flowerTabs.map((item) => {
-                  const active = tab === item.id;
-                  return (
-                    <button
-                      key={item.id}
-                      type="button"
-                      role="tab"
-                      aria-selected={active}
-                      onClick={() => {
-                        setDetailColor(null);
-                        setTab(item.id);
-                      }}
-                      className={clsx('mp-rail-tab', active && 'is-active')}
-                    >
-                      <span>{item.label}</span>
-                    </button>
-                  );
-                })}
+        <>
+          <header className="mp-page-header">
+            <div className="mp-page-header-left">
+              <MobileNavTrigger />
+              {backBanner && <span className="hidden md:inline-flex shrink-0">{backBanner}</span>}
+              <div role="tablist" aria-label={t('flowerWorkbench.title')} className="mp-rail min-w-0">
+                <div className="mp-rail-scroll">
+                  {flowerTabs.map((item) => {
+                    const active = tab === item.id;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={active}
+                        onClick={() => {
+                          setDetailColor(null);
+                          setTab(item.id);
+                        }}
+                        className={clsx('mp-rail-tab', active && 'is-active')}
+                      >
+                        <span>{item.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
             </div>
-          </div>
-          <div className="mp-page-header-right">
-            <HandbookProgressPill
-              label="花色收集"
-              current={owned.size}
-              total={totalCatalogColors}
-            />
-          </div>
-        </header>
+            <div className="mp-page-header-right">
+              <HandbookProgressPill
+                label="花色收集"
+                current={owned.size}
+                total={totalCatalogColors}
+              />
+            </div>
+          </header>
+          {backBanner && (
+            <div className="md:hidden shrink-0 h-[34px] px-3 border-b border-[var(--mp-selected-border)] bg-[var(--mp-accent-soft)] flex items-center">
+              {backBanner}
+            </div>
+          )}
+        </>
       ) : (
         <div className="flex flex-wrap items-center justify-between gap-4 border-b border-border bg-bg-secondary px-6 py-4">
           <div className="flex items-center gap-3.5 min-w-0">

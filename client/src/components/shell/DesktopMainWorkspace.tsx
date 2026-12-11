@@ -12,12 +12,20 @@ import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import clsx from 'clsx';
 import {
+  ArrowDown,
+  ArrowUp,
   Check,
   ChevronDown,
+  ClipboardCopy,
   ClipboardPaste,
+  Clock,
+  Copy,
+  Download,
   FileText,
   History,
   Minus,
+  MoreHorizontal,
+  Pencil,
   Plus,
   X,
 } from 'lucide-react';
@@ -52,7 +60,10 @@ import {
 import { getAllMxuSpecialTasks, getAllMxuSpecialTasksOptions } from '@/types/specialTasks';
 import type { SavedTask } from '@/types/config';
 import type { PresetItem } from '@/types/interface';
+import { useIsMobile } from '@/hooks/useIsMobile';
 import { useShell } from './ShellContext';
+import { MobileNavTrigger } from './MobileNavTrigger';
+import { MobileSheet } from './MobileSheet';
 
 const LazyRecentlyClosedPanel = lazy(async () => {
   const module = await import('@/components/RecentlyClosedPanel');
@@ -127,6 +138,7 @@ function resolvePresetIcon(preset: PresetItem): string {
 
 export function DesktopMainWorkspace() {
   const { t } = useTranslation();
+  const isMobile = useIsMobile();
   const {
     showAddTaskPanel,
     setShowAddTaskPanel,
@@ -137,6 +149,7 @@ export function DesktopMainWorkspace() {
     logsOpen,
     setLogsOpen,
     toggleLogs,
+    setMobileScheduleSheetOpen,
   } = useShell();
 
   const {
@@ -218,8 +231,18 @@ export function DesktopMainWorkspace() {
   const [showRecentlyClosed, setShowRecentlyClosed] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editName, setEditName] = useState('');
+  const [mobileFlowSheetMode, setMobileFlowSheetMode] = useState<'flows' | 'more' | null>(null);
   const [closeConfirm, setCloseConfirm] = useState<CloseConfirmData>(null);
   const { state: menuState, show: showMenu, hide: hideMenu } = useContextMenu();
+
+  // Clear breakpoint-specific popovers/sheets/context menu/inline edit when crossing the 768px threshold
+  useEffect(() => {
+    setAddFlowOpen(false);
+    setQuickPickOpen(false);
+    setMobileFlowSheetMode(null);
+    setEditingId(null);
+    hideMenu();
+  }, [isMobile, hideMenu]);
 
   // Resizable Queue width (260–440px clamped to available width) & Logs drawer height (160–min(480px, 60vh))
   const [queueWidth, setQueueWidth] = useState(() =>
@@ -233,7 +256,7 @@ export function DesktopMainWorkspace() {
   );
   const [narrowPane, setNarrowPane] = useState<'queue' | 'detail'>('queue');
 
-  const isNarrowSplit = containerWidth < 680;
+  const isNarrowSplit = isMobile || containerWidth < 680;
   const maxAllowedQueueWidth = Math.max(
     MIN_QUEUE_WIDTH,
     Math.min(MAX_QUEUE_WIDTH, containerWidth - 280),
@@ -273,13 +296,14 @@ export function DesktopMainWorkspace() {
   }, []);
 
   useEffect(() => {
+    if (isMobile) return;
     updateRailFade();
     const el = tabRailRef.current;
     if (!el || typeof ResizeObserver === 'undefined') return;
     const ro = new ResizeObserver(updateRailFade);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [instances.length, updateRailFade]);
+  }, [instances.length, isMobile, updateRailFade]);
 
   // Close popovers on outside click / Escape
   useEffect(() => {
@@ -519,6 +543,44 @@ export function DesktopMainWorkspace() {
     setEditingId(null);
   };
 
+  const handleExportFlowToClipboard = useCallback(
+    (inst: (typeof instances)[number]) => {
+      const projectName = projectInterface?.name;
+      if (!projectName || inst.selectedTasks.length === 0) return;
+      exportWithToast(
+        inst,
+        projectName,
+        t('preset.exportShareHint', { projectName, tabName: inst.name }),
+        t('preset.exportShareFooter', { projectName }),
+        {
+          success: t('preset.exportSuccess'),
+          failed: t('preset.exportFailed'),
+        },
+        projectInterface?.option,
+      );
+    },
+    [projectInterface?.name, projectInterface?.option, t],
+  );
+
+  const handleExportFlowToFile = useCallback(
+    (inst: (typeof instances)[number]) => {
+      const projectName = projectInterface?.name;
+      if (!projectName || inst.selectedTasks.length === 0) return;
+      exportFileWithToast(
+        inst,
+        projectName,
+        t('preset.exportShareHint', { projectName, tabName: inst.name }),
+        t('preset.exportShareFooter', { projectName }),
+        {
+          success: t('preset.exportFileSuccess'),
+          failed: t('preset.exportFileFailed'),
+        },
+        projectInterface?.option,
+      );
+    },
+    [projectInterface?.name, projectInterface?.option, t],
+  );
+
   const openInstanceContextMenu = (e: React.MouseEvent, instId: string) => {
     const instIndex = instances.findIndex((item) => item.id === instId);
     const inst = instances[instIndex];
@@ -564,39 +626,13 @@ export function DesktopMainWorkspace() {
         id: 'export-clipboard',
         label: t('contextMenu.exportToClipboard', '复制配置到剪贴板'),
         disabled: !projectName || inst.selectedTasks.length === 0,
-        onClick: () => {
-          if (!projectName) return;
-          exportWithToast(
-            inst,
-            projectName,
-            t('preset.exportShareHint', { projectName, tabName: inst.name }),
-            t('preset.exportShareFooter', { projectName }),
-            {
-              success: t('preset.exportSuccess'),
-              failed: t('preset.exportFailed'),
-            },
-            projectInterface?.option,
-          );
-        },
+        onClick: () => handleExportFlowToClipboard(inst),
       },
       {
         id: 'export-file',
         label: t('contextMenu.exportToTxt', '导出配置为 TXT'),
         disabled: !projectName || inst.selectedTasks.length === 0,
-        onClick: () => {
-          if (!projectName) return;
-          exportFileWithToast(
-            inst,
-            projectName,
-            t('preset.exportShareHint', { projectName, tabName: inst.name }),
-            t('preset.exportShareFooter', { projectName }),
-            {
-              success: t('preset.exportFileSuccess'),
-              failed: t('preset.exportFileFailed'),
-            },
-            projectInterface?.option,
-          );
-        },
+        onClick: () => handleExportFlowToFile(inst),
       },
       { id: 'div-close', label: '', divider: true },
       {
@@ -758,13 +794,35 @@ export function DesktopMainWorkspace() {
 
   return (
     <div key="main-view" className="flex-1 min-h-0 flex flex-col overflow-hidden bg-bg-canvas">
-      {/* Chapter 8 Scheme A 56px Page Header: .mp-rail left + [+ 新建自动流 ⌄] [↺ 最近关闭] | Schedule + Start/Stop right */}
-      <header className="mp-page-header !px-5">
+      {/* Chapter 8 Scheme A 56px Page Header (Mobile: compact 52px header with ☰ + flow picker + ⋯ + Start/Stop) */}
+      <header className={clsx('mp-page-header', !isMobile && '!px-5')}>
         <div
           id="tab-bar-area"
           className="flex items-center gap-2 min-w-0 flex-1 overflow-hidden"
         >
-          {hasFlows ? (
+          <MobileNavTrigger />
+          {isMobile ? (
+            hasFlows && activeInstance ? (
+              <button
+                type="button"
+                data-testid="mobile-flow-picker"
+                onClick={() => setMobileFlowSheetMode('flows')}
+                aria-expanded={mobileFlowSheetMode === 'flows'}
+                aria-label={t('redesign.nav.instances', '切换自动流')}
+                className="h-9 px-2.5 rounded-[8px] border border-border bg-bg-panel text-[13px] font-semibold text-text-primary inline-flex items-center gap-1.5 min-w-0 max-w-[184px] hover:bg-bg-hover transition-colors"
+              >
+                {activeInstance.isRunning && (
+                  <span className="w-2 h-2 rounded-full bg-accent task-running-indicator shrink-0" />
+                )}
+                <span className="truncate">{activeInstance.name}</span>
+                <ChevronDown className="w-3.5 h-3.5 text-text-muted shrink-0" />
+              </button>
+            ) : (
+              <span className="mp-page-title">
+                {t('redesign.nav.instances', '自动流')}
+              </span>
+            )
+          ) : hasFlows ? (
             <div className="mp-rail min-w-0">
               <div className="relative min-w-0 flex-1 overflow-hidden flex items-center">
                 <div
@@ -872,81 +930,99 @@ export function DesktopMainWorkspace() {
           )}
         </div>
 
-        {/* Right Header Cluster: [+ 新建自动流 ⌄] [↺ 最近关闭] | Running Progress + Schedule + Start/Stop */}
+        {/* Right Header Cluster: Desktop [+ 新建自动流] [↺ 最近关闭] | Progress + Schedule + Start/Stop; Mobile [⋯] + [Start/Stop] */}
         <div className="mp-page-header-right">
-          {hasFlows && (
-            <button
-              ref={addFlowBtnRef}
-              type="button"
-              onClick={handleOpenAddFlowMenu}
-              aria-expanded={addFlowOpen}
-              title={t('tabBar.newInstance', '新建自动流')}
-              className={clsx(
-                'h-8 px-2 rounded-[8px] inline-flex items-center gap-1 text-[13px] font-medium transition-colors whitespace-nowrap shrink-0',
-                addFlowOpen
-                  ? 'bg-bg-panel text-text-primary'
-                  : 'text-text-secondary hover:bg-bg-panel hover:text-text-primary',
-              )}
-            >
-              <Plus className="w-3.5 h-3.5 shrink-0" />
-              <span>{t('tabBar.newInstance', '新建自动流')}</span>
-            </button>
-          )}
-
-          {recentlyClosed.length > 0 && (
-            <button
-              ref={recentBtnRef}
-              type="button"
-              onClick={() => setShowRecentlyClosed((v) => !v)}
-              aria-expanded={showRecentlyClosed}
-              title={t('recentlyClosed.title', '最近关闭')}
-              className={clsx(
-                'h-8 px-2 rounded-[8px] inline-flex items-center gap-1 text-[13px] font-medium transition-colors whitespace-nowrap shrink-0',
-                showRecentlyClosed
-                  ? 'bg-bg-panel text-text-primary'
-                  : 'text-text-secondary hover:bg-bg-panel hover:text-text-primary',
-              )}
-            >
-              <History className="w-3.5 h-3.5 shrink-0" />
-              <span>{t('recentlyClosed.title', '最近关闭')}</span>
-            </button>
-          )}
-
-          {hasFlows && <span className="w-px h-4 bg-border-strong mx-1 shrink-0" aria-hidden="true" />}
-
-          {hasFlows && isRunning && runProgress && (
-            <div className="hidden xl:inline-flex items-center gap-2 text-[12px] text-text-secondary tabular-nums whitespace-nowrap mr-1">
-              <span className="w-2 h-2 rounded-full bg-accent task-running-indicator shrink-0" />
-              <span className="font-semibold text-accent">{t('redesign.nav.running')}</span>
-              <span className="text-text-muted">·</span>
-              <span>
-                {runProgress.currentIndex}/{runProgress.total}
-              </span>
-              <span className="text-text-muted">·</span>
-              <span className="font-mono text-text-muted">{formatElapsed(runElapsedSec)}</span>
-            </div>
-          )}
-
-          {hasFlows && isNarrowSplit && (
-            <div className="mp-segmented shrink-0">
+          {isMobile ? (
+            hasFlows && (
               <button
                 type="button"
-                onClick={() => setNarrowPane('queue')}
-                className={clsx('mp-seg-item !h-7 !px-2 text-xs', narrowPane === 'queue' && 'active')}
+                data-testid="mobile-workspace-more"
+                onClick={() => setMobileFlowSheetMode('more')}
+                aria-expanded={mobileFlowSheetMode === 'more'}
+                aria-label={t('redesign.mobile.moreActions', '更多操作')}
+                title={t('redesign.mobile.moreActions', '更多操作')}
+                className="w-9 h-9 rounded-[8px] border border-border-strong bg-bg-elevated text-text-secondary hover:bg-bg-hover hover:text-text-primary inline-flex items-center justify-center shrink-0 shadow-[var(--mp-shadow-ctrl)] transition-colors"
               >
-                队列
+                <MoreHorizontal className="w-4 h-4" />
               </button>
-              <button
-                type="button"
-                onClick={() => setNarrowPane('detail')}
-                className={clsx('mp-seg-item !h-7 !px-2 text-xs', narrowPane === 'detail' && 'active')}
-              >
-                配置
-              </button>
-            </div>
+            )
+          ) : (
+            <>
+              {hasFlows && (
+                <button
+                  ref={addFlowBtnRef}
+                  type="button"
+                  onClick={handleOpenAddFlowMenu}
+                  aria-expanded={addFlowOpen}
+                  title={t('tabBar.newInstance', '新建自动流')}
+                  className={clsx(
+                    'h-8 px-2 rounded-[8px] inline-flex items-center gap-1 text-[13px] font-medium transition-colors whitespace-nowrap shrink-0',
+                    addFlowOpen
+                      ? 'bg-bg-panel text-text-primary'
+                      : 'text-text-secondary hover:bg-bg-panel hover:text-text-primary',
+                  )}
+                >
+                  <Plus className="w-3.5 h-3.5 shrink-0" />
+                  <span>{t('tabBar.newInstance', '新建自动流')}</span>
+                </button>
+              )}
+
+              {recentlyClosed.length > 0 && (
+                <button
+                  ref={recentBtnRef}
+                  type="button"
+                  onClick={() => setShowRecentlyClosed((v) => !v)}
+                  aria-expanded={showRecentlyClosed}
+                  title={t('recentlyClosed.title', '最近关闭')}
+                  className={clsx(
+                    'h-8 px-2 rounded-[8px] inline-flex items-center gap-1 text-[13px] font-medium transition-colors whitespace-nowrap shrink-0',
+                    showRecentlyClosed
+                      ? 'bg-bg-panel text-text-primary'
+                      : 'text-text-secondary hover:bg-bg-panel hover:text-text-primary',
+                  )}
+                >
+                  <History className="w-3.5 h-3.5 shrink-0" />
+                  <span>{t('recentlyClosed.title', '最近关闭')}</span>
+                </button>
+              )}
+
+              {hasFlows && <span className="w-px h-4 bg-border-strong mx-1 shrink-0" aria-hidden="true" />}
+
+              {hasFlows && isRunning && runProgress && (
+                <div className="hidden xl:inline-flex items-center gap-2 text-[12px] text-text-secondary tabular-nums whitespace-nowrap mr-1">
+                  <span className="w-2 h-2 rounded-full bg-accent task-running-indicator shrink-0" />
+                  <span className="font-semibold text-accent">{t('redesign.nav.running')}</span>
+                  <span className="text-text-muted">·</span>
+                  <span>
+                    {runProgress.currentIndex}/{runProgress.total}
+                  </span>
+                  <span className="text-text-muted">·</span>
+                  <span className="font-mono text-text-muted">{formatElapsed(runElapsedSec)}</span>
+                </div>
+              )}
+
+              {hasFlows && isNarrowSplit && (
+                <div className="mp-segmented shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setNarrowPane('queue')}
+                    className={clsx('mp-seg-item !h-7 !px-2 text-xs', narrowPane === 'queue' && 'active')}
+                  >
+                    队列
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setNarrowPane('detail')}
+                    className={clsx('mp-seg-item !h-7 !px-2 text-xs', narrowPane === 'detail' && 'active')}
+                  >
+                    配置
+                  </button>
+                </div>
+              )}
+            </>
           )}
 
-          {/* Portal destination for persistent desktop Toolbar header actions (Schedule + Start/Stop) */}
+          {/* Portal destination for persistent desktop Toolbar header actions (Desktop: Schedule + Start/Stop; Mobile: Start/Stop) */}
           <div
             ref={setToolbarSlotEl}
             className={clsx('inline-flex items-center gap-2 shrink-0', !hasFlows && 'hidden')}
@@ -954,9 +1030,48 @@ export function DesktopMainWorkspace() {
         </div>
       </header>
 
+      {/* Mobile unified Queue / Detail subbar (Q4: single-pane switch across entire 375–767px range) */}
+      {isMobile && hasFlows && (
+        <div className="h-10 shrink-0 px-3 border-b border-border bg-bg-canvas flex items-center justify-between gap-2">
+          <div className="mp-segmented shrink-0">
+            <button
+              type="button"
+              onClick={() => setNarrowPane('queue')}
+              className={clsx('mp-seg-item !h-7 !px-2.5 text-xs', narrowPane === 'queue' && 'active')}
+            >
+              {t('redesign.mobile.queueTab', '队列')} · {tasks.length}
+            </button>
+            <button
+              type="button"
+              onClick={() => setNarrowPane('detail')}
+              className={clsx('mp-seg-item !h-7 !px-2.5 text-xs', narrowPane === 'detail' && 'active')}
+            >
+              {t('redesign.mobile.configTab', '配置')}
+            </button>
+          </div>
+          {isRunning && runProgress ? (
+            <div className="inline-flex items-center gap-1.5 text-xs text-text-secondary tabular-nums min-w-0">
+              <span className="w-1.5 h-1.5 rounded-full bg-accent task-running-indicator shrink-0" />
+              <span className="font-semibold text-accent shrink-0">
+                {runProgress.currentIndex}/{runProgress.total}
+              </span>
+              <span className="font-mono text-text-muted shrink-0">{formatElapsed(runElapsedSec)}</span>
+            </div>
+          ) : narrowPane === 'detail' ? (
+            <span className="text-xs text-text-muted tabular-nums truncate">
+              {t('redesign.mobile.selectedCount', {
+                selected: enabledCount,
+                total: tasks.length,
+                defaultValue: `${enabledCount}/${tasks.length} 已选`,
+              })}
+            </span>
+          ) : null}
+        </div>
+      )}
+
       {/* Zero-Flows Empty State (Chapter 8 m1-05-empty-no-flows.html) */}
       {!hasFlows ? (
-        <div className="flex-1 min-h-0 overflow-y-auto px-8 py-10 flex flex-col items-center justify-center gap-8">
+        <div className="flex-1 min-h-0 overflow-y-auto px-4 py-6 md:px-8 md:py-10 flex flex-col items-center justify-center gap-6 md:gap-8">
           <div className="flex flex-col items-center text-center gap-3 max-w-[440px]">
             <span className="w-12 h-12 rounded-[8px] bg-bg-panel inline-flex items-center justify-center">
               <img src={GAME_ICONS.footprint} alt="" aria-hidden="true" className="w-7 h-7 object-contain" />
@@ -1159,7 +1274,8 @@ export function DesktopMainWorkspace() {
       )}
 
       {/* Single-level + 新建自动流 dropdown (Chapter 8 m1-14: blank + presets + clipboard/TXT import) */}
-      {addFlowOpen &&
+      {!isMobile &&
+        addFlowOpen &&
         createPortal(
           <div
             ref={addFlowMenuRef}
@@ -1234,7 +1350,8 @@ export function DesktopMainWorkspace() {
         )}
 
       {/* Overflow quick-pick dropdown */}
-      {quickPickOpen &&
+      {!isMobile &&
+        quickPickOpen &&
         createPortal(
           <div
             ref={quickPickMenuRef}
@@ -1271,6 +1388,304 @@ export function DesktopMainWorkspace() {
           </div>,
           document.body,
         )}
+
+      {/* Mobile Flow Switcher & Header Overflow Bottom Sheet */}
+      {isMobile && mobileFlowSheetMode !== null && (
+        <MobileSheet
+          open
+          onClose={() => {
+            setMobileFlowSheetMode(null);
+            setEditingId(null);
+          }}
+          title={
+            mobileFlowSheetMode === 'flows'
+              ? t('redesign.nav.instances', '切换与管理自动流')
+              : t('redesign.mobile.moreActions', '新建与更多操作')
+          }
+          maxHeight="80dvh"
+        >
+          <div className="divide-y divide-border">
+            {mobileFlowSheetMode === 'flows' && hasFlows && (
+              <div className="p-3 space-y-1">
+                <div className="px-2 pb-1 text-xs font-semibold text-text-muted">
+                  {t('redesign.mobile.currentFlowsHint', '当前自动流（点击切换）')}
+                </div>
+                {instances.map((inst) => {
+                  const isActive = inst.id === activeInstance?.id;
+                  const isEditingThis = editingId === inst.id;
+                  return (
+                    <div
+                      key={inst.id}
+                      className={clsx(
+                        'min-h-10 px-2.5 py-1.5 rounded-[8px] flex items-center gap-2 transition-colors',
+                        isActive
+                          ? 'bg-[var(--mp-selected-bg)] text-accent font-semibold'
+                          : 'text-text-primary hover:bg-bg-hover',
+                      )}
+                    >
+                      {isEditingThis ? (
+                        <div className="flex-1 flex items-center gap-1.5 min-w-0">
+                          <input
+                            type="text"
+                            value={editName}
+                            autoFocus
+                            onChange={(e) => setEditName(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') handleSaveRename();
+                              if (e.key === 'Escape') setEditingId(null);
+                            }}
+                            className="flex-1 min-w-0 h-8 px-2 text-[13px] rounded-[6px] border border-accent bg-bg-elevated text-text-primary focus:outline-none"
+                          />
+                          <button
+                            type="button"
+                            onClick={handleSaveRename}
+                            className="h-8 px-2.5 rounded-[6px] bg-accent text-on-accent text-xs font-semibold shrink-0"
+                          >
+                            {t('common.save', '保存')}
+                          </button>
+                        </div>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setActiveInstance(inst.id);
+                              setMobileFlowSheetMode(null);
+                            }}
+                            className="flex-1 min-w-0 flex items-center gap-2 text-left text-[13px]"
+                          >
+                            <span
+                              className={clsx(
+                                'w-2 h-2 rounded-full shrink-0',
+                                inst.isRunning
+                                  ? 'bg-accent task-running-indicator'
+                                  : isActive
+                                    ? 'bg-accent'
+                                    : 'bg-border-strong',
+                              )}
+                            />
+                            <span className="truncate">{inst.name}</span>
+                            {inst.isRunning && (
+                              <span className="text-xs font-medium text-accent shrink-0">
+                                {t('redesign.nav.running', '运行中')}
+                              </span>
+                            )}
+                          </button>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              aria-label={t('contextMenu.rename', '重命名')}
+                              onClick={() => {
+                                setEditingId(inst.id);
+                                setEditName(inst.name);
+                              }}
+                              className="w-7 h-7 rounded-[6px] inline-flex items-center justify-center text-text-muted hover:bg-bg-hover hover:text-text-primary"
+                            >
+                              <Pencil className="w-3.5 h-3.5" />
+                            </button>
+                            {instances.length > 1 && !inst.isRunning && (
+                              <button
+                                type="button"
+                                aria-label={t('common.close')}
+                                onClick={() => {
+                                  setMobileFlowSheetMode(null);
+                                  handleRequestCloseInstances([inst.id], inst.name);
+                                }}
+                                className="w-7 h-7 rounded-[6px] inline-flex items-center justify-center text-text-muted hover:bg-error/10 hover:text-error"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* Active flow management actions (duplicate / reorder / export) */}
+            {activeInstance && (
+              <div className="p-3 space-y-1">
+                <div className="px-2 pb-1 text-xs font-semibold text-text-muted truncate">
+                  {t('redesign.mobile.activeFlowActions', {
+                    name: activeInstance.name,
+                    defaultValue: `当前自动流 · ${activeInstance.name}`,
+                  })}
+                </div>
+                {(() => {
+                  const activeIndex = instances.findIndex((item) => item.id === activeInstance.id);
+                  const exportDisabled =
+                    !projectInterface?.name || activeInstance.selectedTasks.length === 0;
+                  return (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          duplicateInstance(activeInstance.id);
+                          setMobileFlowSheetMode(null);
+                        }}
+                        className="w-full h-10 px-2.5 rounded-[8px] flex items-center gap-2.5 text-[13px] font-medium text-text-primary hover:bg-bg-hover text-left"
+                      >
+                        <Copy className="w-4 h-4 text-text-secondary shrink-0" />
+                        <span>{t('contextMenu.duplicateInstance', '复制自动流')}</span>
+                      </button>
+                      {instances.length > 1 && (
+                        <div className="grid grid-cols-2 gap-1.5 pt-0.5 pb-1">
+                          <button
+                            type="button"
+                            disabled={activeIndex <= 0}
+                            onClick={() => reorderInstances(activeIndex, activeIndex - 1)}
+                            className="h-9 px-2.5 rounded-[8px] border border-border bg-bg-panel/60 text-xs font-medium text-text-primary hover:bg-bg-hover disabled:opacity-45 disabled:cursor-not-allowed inline-flex items-center justify-center gap-1.5"
+                          >
+                            <ArrowUp className="w-3.5 h-3.5 text-text-secondary shrink-0" />
+                            <span>{t('contextMenu.moveUp', '上移')}</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={activeIndex < 0 || activeIndex >= instances.length - 1}
+                            onClick={() => reorderInstances(activeIndex, activeIndex + 1)}
+                            className="h-9 px-2.5 rounded-[8px] border border-border bg-bg-panel/60 text-xs font-medium text-text-primary hover:bg-bg-hover disabled:opacity-45 disabled:cursor-not-allowed inline-flex items-center justify-center gap-1.5"
+                          >
+                            <ArrowDown className="w-3.5 h-3.5 text-text-secondary shrink-0" />
+                            <span>{t('contextMenu.moveDown', '下移')}</span>
+                          </button>
+                        </div>
+                      )}
+                      <button
+                        type="button"
+                        disabled={exportDisabled}
+                        onClick={() => {
+                          setMobileFlowSheetMode(null);
+                          handleExportFlowToClipboard(activeInstance);
+                        }}
+                        className="w-full h-10 px-2.5 rounded-[8px] flex items-center gap-2.5 text-[13px] font-medium text-text-primary hover:bg-bg-hover disabled:opacity-45 disabled:cursor-not-allowed text-left"
+                      >
+                        <ClipboardCopy className="w-4 h-4 text-text-secondary shrink-0" />
+                        <span>{t('contextMenu.exportToClipboard', '复制配置到剪贴板')}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={exportDisabled}
+                        onClick={() => {
+                          setMobileFlowSheetMode(null);
+                          handleExportFlowToFile(activeInstance);
+                        }}
+                        className="w-full h-10 px-2.5 rounded-[8px] flex items-center gap-2.5 text-[13px] font-medium text-text-primary hover:bg-bg-hover disabled:opacity-45 disabled:cursor-not-allowed text-left"
+                      >
+                        <Download className="w-4 h-4 text-text-secondary shrink-0" />
+                        <span>{t('contextMenu.exportToTxt', '导出配置为 TXT')}</span>
+                      </button>
+                    </>
+                  );
+                })()}
+              </div>
+            )}
+
+            {/* Quick schedule & recently closed */}
+            <div className="p-3 space-y-1">
+              <div className="px-2 pb-1 text-xs font-semibold text-text-muted">
+                {t('redesign.mobile.toolsAndManage', '工具与管理')}
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileFlowSheetMode(null);
+                  setMobileScheduleSheetOpen(true);
+                }}
+                className="w-full h-10 px-2.5 rounded-[8px] flex items-center gap-2.5 text-[13px] font-medium text-text-primary hover:bg-bg-hover text-left"
+              >
+                <Clock className="w-4 h-4 text-text-secondary shrink-0" />
+                <span>{t('schedule.title', '定时任务')}</span>
+              </button>
+              {recentlyClosed.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileFlowSheetMode(null);
+                    setShowRecentlyClosed(true);
+                  }}
+                  className="w-full h-10 px-2.5 rounded-[8px] flex items-center justify-between gap-2 text-[13px] font-medium text-text-primary hover:bg-bg-hover text-left"
+                >
+                  <span className="inline-flex items-center gap-2.5">
+                    <History className="w-4 h-4 text-text-secondary shrink-0" />
+                    <span>{t('recentlyClosed.title', '最近关闭')}</span>
+                  </span>
+                  <span className="text-xs text-text-muted tabular-nums">{recentlyClosed.length} 项</span>
+                </button>
+              )}
+            </div>
+
+            {/* Create new flow (blank / presets / import) */}
+            <div className="p-3 space-y-1">
+              <div className="px-2 pb-1 text-xs font-semibold text-text-muted">
+                {t('tabBar.newInstance', '新建自动流')}
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileFlowSheetMode(null);
+                  handleCreateBlankFlow();
+                }}
+                className="w-full h-10 px-2.5 rounded-[8px] flex items-center gap-2.5 text-[13px] font-semibold text-accent hover:bg-bg-hover text-left"
+              >
+                <Plus className="w-4 h-4 shrink-0" />
+                <span>{t('redesign.nav.blankInstance', '新建空白自动流')}</span>
+              </button>
+              {presets.map((preset) => {
+                const label = resolveI18nText(preset.label, translations) || preset.name;
+                return (
+                  <button
+                    key={preset.name}
+                    type="button"
+                    onClick={() => {
+                      setMobileFlowSheetMode(null);
+                      handleCreateFromPreset(preset.name, label);
+                    }}
+                    className="w-full h-10 px-2.5 rounded-[8px] flex items-center justify-between gap-2 text-[13px] text-text-primary hover:bg-bg-hover text-left"
+                  >
+                    <span className="flex items-center gap-2.5 min-w-0">
+                      <img
+                        src={resolvePresetIcon(preset)}
+                        alt=""
+                        aria-hidden="true"
+                        className="w-5 h-5 shrink-0 object-contain"
+                      />
+                      <span className="truncate">{label}</span>
+                    </span>
+                    <span className="text-xs text-text-muted tabular-nums shrink-0">
+                      {preset.task.length} 项
+                    </span>
+                  </button>
+                );
+              })}
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileFlowSheetMode(null);
+                  void handleImportNewFlow('clipboard');
+                }}
+                className="w-full h-10 px-2.5 rounded-[8px] flex items-center gap-2.5 text-[13px] text-text-primary hover:bg-bg-hover text-left"
+              >
+                <ClipboardPaste className="w-4 h-4 text-text-secondary shrink-0" />
+                <span>{t('contextMenu.importFromClipboard', '从剪贴板导入')}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileFlowSheetMode(null);
+                  void handleImportNewFlow('file');
+                }}
+                className="w-full h-10 px-2.5 rounded-[8px] flex items-center gap-2.5 text-[13px] text-text-primary hover:bg-bg-hover text-left"
+              >
+                <FileText className="w-4 h-4 text-text-secondary shrink-0" />
+                <span>{t('contextMenu.importFromTxt', '从 TXT 文件导入')}</span>
+              </button>
+            </div>
+          </div>
+        </MobileSheet>
+      )}
 
       {/* Recently Closed Panel */}
       {showRecentlyClosed && (

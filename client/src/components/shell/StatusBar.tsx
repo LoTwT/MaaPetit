@@ -14,6 +14,7 @@ import {
   updateIndicatorState,
 } from '@/components/TopBarUpdateIndicator';
 import { isTauri } from '@/utils/paths';
+import { useIsMobile } from '@/hooks/useIsMobile';
 import { useShell } from './ShellContext';
 
 const LazyUpdatePanel = lazy(async () => {
@@ -23,6 +24,7 @@ const LazyUpdatePanel = lazy(async () => {
 
 export function StatusBar() {
   const { t } = useTranslation();
+  const isMobile = useIsMobile();
   const { connectAnchorRef, connectPopoverOpen, toggleConnectPopover, navigateRootPage } =
     useShell();
   const updateLinkRef = useRef<HTMLButtonElement>(null);
@@ -125,6 +127,60 @@ export function StatusBar() {
       },
     );
   };
+
+  if (isMobile) {
+    return (
+      <footer className="min-h-10 shrink-0 bg-bg-chrome border-t border-border-chrome px-3 py-1.5 pb-[max(0.375rem,env(safe-area-inset-bottom))] flex items-center justify-between gap-2 text-xs text-text-secondary select-none">
+        <button
+          id="connection-panel"
+          ref={connectAnchorRef}
+          type="button"
+          data-connect-trigger="true"
+          onClick={(e) => toggleConnectPopover(e.currentTarget)}
+          aria-expanded={connectPopoverOpen}
+          className={clsx(
+            'mp-conn-pill min-w-0 max-w-[calc(100%-48px)] !h-7',
+            isConnected
+              ? clsx('mp-conn-pill-ok', connectPopoverOpen && 'open')
+              : isConnecting
+                ? 'mp-conn-pill-connecting'
+                : 'mp-conn-pill-warn',
+          )}
+        >
+          <span
+            className={clsx(
+              'w-[7px] h-[7px] rounded-full shrink-0',
+              isConnected ? 'bg-success' : isConnecting ? 'bg-accent animate-pulse' : 'bg-warning',
+            )}
+          />
+          <span className="truncate">
+            {isConnected
+              ? deviceLabel
+                ? `${t('controller.connected')} · ${deviceLabel}`
+                : t('controller.connected')
+              : isConnecting
+                ? t('controller.connecting')
+                : t('controller.disconnected')}
+          </span>
+          {connectPopoverOpen ? (
+            <ChevronDown className="w-3.5 h-3.5 shrink-0 opacity-75" aria-hidden="true" />
+          ) : (
+            <ChevronUp className="w-3.5 h-3.5 shrink-0 opacity-75" aria-hidden="true" />
+          )}
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setTheme(isDark ? 'light' : 'dark')}
+          aria-label={isDark ? t('settings.themeLight', '浅色模式') : t('settings.themeDark', '深色模式')}
+          title={isDark ? t('settings.themeLight', '浅色模式') : t('settings.themeDark', '深色模式')}
+          className="w-7 h-7 rounded-[6px] border border-border-strong bg-bg-elevated inline-flex items-center justify-center text-text-secondary hover:bg-bg-hover hover:text-text-primary transition-colors shrink-0"
+        >
+          {isDark ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
+        </button>
+      </footer>
+    );
+  }
 
   return (
     <footer className="h-8 shrink-0 bg-bg-chrome border-t border-border-chrome flex items-stretch text-xs text-text-secondary select-none">

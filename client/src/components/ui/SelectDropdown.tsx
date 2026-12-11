@@ -242,16 +242,27 @@ export function useDropdownPosition({
       onClose();
     };
 
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        onClose();
+        triggerRef.current?.focus();
+      }
+    };
+
     window.addEventListener('resize', handleResize);
     window.visualViewport?.addEventListener('resize', handleResize);
     window.addEventListener('scroll', handleScroll, true);
     document.addEventListener('mousedown', handleMouseDown);
+    document.addEventListener('keydown', handleKeyDown, true);
 
     return () => {
       window.removeEventListener('resize', handleResize);
       window.visualViewport?.removeEventListener('resize', handleResize);
       window.removeEventListener('scroll', handleScroll, true);
       document.removeEventListener('mousedown', handleMouseDown);
+      document.removeEventListener('keydown', handleKeyDown, true);
     };
   }, [open, updatePosition, triggerRef, menuRef, onClose]);
 

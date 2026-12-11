@@ -207,11 +207,12 @@ export function DesktopAppShell({
 
   return (
     <div
-      className={`h-full w-full flex flex-col overflow-hidden bg-bg-canvas relative ${backgroundImageDataUrl ? 'has-background-image' : ''}`}
+      className={`h-[100dvh] md:h-full w-full flex flex-col overflow-x-auto overflow-y-hidden md:overflow-hidden bg-bg-canvas relative ${backgroundImageDataUrl ? 'has-background-image' : ''}`}
     >
-      <BackgroundOverlay imageDataUrl={backgroundImageDataUrl} opacity={backgroundOpacity} />
+      <div className="min-w-[375px] md:min-w-0 w-full flex-1 min-h-0 flex flex-col relative">
+        <BackgroundOverlay imageDataUrl={backgroundImageDataUrl} opacity={backgroundOpacity} />
 
-      <ConnectionLostOverlay />
+        <ConnectionLostOverlay />
 
       {/* TitleBar stays at z-[200] so window controls remain reachable above dialogs */}
       <div className="relative z-[200] shrink-0">
@@ -402,6 +403,7 @@ export function DesktopAppShell({
       <div className="relative z-[148]">{globalModals}</div>
 
       {toaster}
+      </div>
     </div>
   );
 }

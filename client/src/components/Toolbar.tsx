@@ -43,6 +43,8 @@ import {
   resolveCompatTaskDef,
 } from '@/types/pretasks';
 import type { TaskConfig, ControllerConfig } from '@/types/maa';
+import { useIsMobile } from '@/hooks/useIsMobile';
+import { useOptionalShell } from './shell/ShellContext';
 import { normalizeAgentConfigs } from '@/types/interface';
 import {
   buildDesktopWindowControllerConfig,
@@ -246,6 +248,23 @@ export function Toolbar({
   const [isStopping, setIsStopping] = useState(false);
   const [showSchedulePanel, setShowSchedulePanel] = useState(false);
   const [showSchedulePopover, setShowSchedulePopover] = useState(false);
+  const isMobile = useIsMobile();
+  const shell = useOptionalShell();
+  const schedulePopoverVisible =
+    showSchedulePopover || Boolean(isMobile && shell?.mobileScheduleSheetOpen);
+  const setMobileScheduleSheetOpen = shell?.setMobileScheduleSheetOpen;
+  const prevIsMobileRef = useRef(isMobile);
+  const closeSchedulePopover = useCallback(() => {
+    setShowSchedulePopover(false);
+    setMobileScheduleSheetOpen?.(false);
+  }, [setMobileScheduleSheetOpen]);
+
+  useEffect(() => {
+    if (prevIsMobileRef.current === isMobile) return;
+    prevIsMobileRef.current = isMobile;
+    setShowSchedulePopover(false);
+    setMobileScheduleSheetOpen?.(false);
+  }, [isMobile, setMobileScheduleSheetOpen]);
   const scheduleAnchorRef = useRef<HTMLDivElement>(null);
   const [editingSchedulePolicyId, setEditingSchedulePolicyId] = useState<string | 'new' | null>(null);
 
@@ -1908,33 +1927,35 @@ export function Toolbar({
 
   const barContent = desktopHeaderMode ? (
     <div className={clsx('inline-flex items-center gap-2 shrink-0', className)}>
-      <div ref={scheduleAnchorRef} className="relative">
-        <ScheduleButton
-          desktopHeaderMode
-          nextScheduleLabel={nextScheduleLabel}
-          enabledCount={enabledPolicies.length}
-          scheduleExecution={instance ? scheduleExecutions[instance.id] : null}
-          showPanel={showSchedulePopover || showSchedulePanel}
-          onToggle={() => setShowSchedulePopover((v) => !v)}
-        />
-        {showSchedulePopover && instance && (
-          <ScheduleQuickPopover
-            instanceId={instance.id}
-            anchorRef={scheduleAnchorRef}
-            onClose={() => setShowSchedulePopover(false)}
-            onEditPolicy={(policyId) => {
-              setShowSchedulePopover(false);
-              setEditingSchedulePolicyId(policyId);
-              setShowSchedulePanel(true);
-            }}
-            onAddPolicy={() => {
-              setShowSchedulePopover(false);
-              setEditingSchedulePolicyId('new');
-              setShowSchedulePanel(true);
-            }}
+      {!isMobile && (
+        <div ref={scheduleAnchorRef} className="relative">
+          <ScheduleButton
+            desktopHeaderMode
+            nextScheduleLabel={nextScheduleLabel}
+            enabledCount={enabledPolicies.length}
+            scheduleExecution={instance ? scheduleExecutions[instance.id] : null}
+            showPanel={schedulePopoverVisible || showSchedulePanel}
+            onToggle={() => setShowSchedulePopover((v) => !v)}
           />
-        )}
-      </div>
+          {schedulePopoverVisible && instance && (
+            <ScheduleQuickPopover
+              instanceId={instance.id}
+              anchorRef={scheduleAnchorRef}
+              onClose={closeSchedulePopover}
+              onEditPolicy={(policyId) => {
+                closeSchedulePopover();
+                setEditingSchedulePolicyId(policyId);
+                setShowSchedulePanel(true);
+              }}
+              onAddPolicy={() => {
+                closeSchedulePopover();
+                setEditingSchedulePolicyId('new');
+                setShowSchedulePanel(true);
+              }}
+            />
+          )}
+        </div>
+      )}
       {startStopButton}
     </div>
   ) : (
@@ -2023,6 +2044,24 @@ export function Toolbar({
 
   const modals = (
     <>
+      {/* Mobile schedule quick sheet bridged from mobile workspace overflow menu */}
+      {desktopHeaderMode && isMobile && schedulePopoverVisible && instance && (
+        <ScheduleQuickPopover
+          instanceId={instance.id}
+          onClose={closeSchedulePopover}
+          onEditPolicy={(policyId) => {
+            closeSchedulePopover();
+            setEditingSchedulePolicyId(policyId);
+            setShowSchedulePanel(true);
+          }}
+          onAddPolicy={() => {
+            closeSchedulePopover();
+            setEditingSchedulePolicyId('new');
+            setShowSchedulePanel(true);
+          }}
+        />
+      )}
+
       {/* 定时执行面板 */}
       {showSchedulePanel && instance && (
         <SchedulePanel

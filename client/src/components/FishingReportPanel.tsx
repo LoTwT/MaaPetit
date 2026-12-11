@@ -578,7 +578,7 @@ export function FishingReportPanel({
   }, [monthDays, daysMap, metric, fishFilter, knownFishRarity]);
 
   return (
-    <div className="flex flex-col gap-4 min-h-0 flex-1">
+    <div className="flex flex-col gap-4 shrink-0 lg:min-h-0 lg:flex-1">
       {/* 独立嵌入模式下的控制条（桌面端统计页已上提至统一 56px 顶栏，不重复渲染） */}
       {!hideToolbar && (
         <div className="flex flex-wrap items-center gap-2 rounded-[8px] border border-border bg-bg-elevated px-4 py-3">
@@ -715,9 +715,9 @@ export function FishingReportPanel({
           </div>
         </div>
 
-        <div className="mp-card p-4 flex flex-col gap-2">
+        <div className="mp-card p-3 sm:p-4 flex flex-col gap-2">
           <span className="text-xs font-medium text-text-muted">本月钓鱼时长与效率</span>
-          <div className="text-2xl font-bold leading-7 tabular-nums text-text-primary">
+          <div className="text-lg sm:text-2xl font-bold leading-6 sm:leading-7 tabular-nums text-text-primary">
             {formatDuration(monthTotals.durationSecs)}
           </div>
           <div className="text-xs text-text-muted tabular-nums">
@@ -795,13 +795,13 @@ export function FishingReportPanel({
         </section>
       ) : (
         /* 第八章 stats-02 / stats-02b：440px 左卡（月历|趋势切换）+ 1fr 右卡（当日渔获明细）主从一屏联动 */
-        <div className="grid grid-cols-1 gap-4 lg:grid-cols-[440px_minmax(0,1fr)] flex-1 min-h-0">
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-[440px_minmax(0,1fr)] shrink-0 lg:flex-1 lg:min-h-0">
           {/* 左卡：月历 / 趋势视图 */}
-          <section className="mp-card flex flex-col min-h-0">
+          <section className="mp-card flex flex-col lg:min-h-0">
             <div className="mp-card-head">
               <div className="flex items-center gap-2 min-w-0">
                 <h2 className="mp-card-title truncate">{formatMonthLabel(monthKey)} 每日渔获</h2>
-                <span className="text-xs text-text-muted shrink-0">
+                <span className="hidden sm:inline text-xs text-text-muted shrink-0">
                   {leftView === 'calendar' ? '点日期看明细' : '点柱看明细'}
                 </span>
               </div>
@@ -860,7 +860,7 @@ export function FishingReportPanel({
                         type="button"
                         onClick={() => setSelectedDay(day)}
                         className={clsx(
-                          'relative flex h-[52px] flex-col justify-between rounded-[4px] border p-1.5 text-left transition-all',
+                          'relative flex h-[52px] flex-col justify-between rounded-[4px] border p-1 sm:p-1.5 text-left transition-all overflow-hidden',
                           isSelected
                             ? 'border-accent bg-[var(--mp-accent-soft)] ring-1 ring-accent'
                             : hasActivity
@@ -875,26 +875,26 @@ export function FishingReportPanel({
                             : undefined
                         }
                       >
-                        <div className="flex items-center justify-between gap-0.5">
+                        <div className="flex items-center justify-between gap-0.5 min-w-0">
                           <span
                             className={clsx(
-                              'text-xs font-semibold tabular-nums leading-none',
+                              'text-xs font-semibold tabular-nums leading-none shrink-0',
                               isToday ? 'text-accent' : 'text-text-primary',
                             )}
                           >
                             {dayNum}
                           </span>
                           {(hasGoldFish || hasPurpleFish || hasRadiantFish || hasGoldShadow) && (
-                            <span className="inline-flex items-center gap-0.5">
+                            <span className="inline-flex items-center gap-0.5 shrink-0">
                               {hasRadiantFish && (
                                 <span
-                                  className="h-1.5 w-1.5 rounded-full bg-fuchsia-500"
+                                  className="h-1 w-1 sm:h-1.5 sm:w-1.5 rounded-full bg-fuchsia-500"
                                   title={`当日焕彩个体 ${s!.radiant_catches} 条`}
                                 />
                               )}
                               {(hasGoldFish || hasGoldShadow) && (
                                 <span
-                                  className="h-1.5 w-1.5 rounded-full bg-amber-500"
+                                  className="h-1 w-1 sm:h-1.5 sm:w-1.5 rounded-full bg-amber-500"
                                   title={
                                     hasGoldFish
                                       ? `当日金色品质 ${rc.gold} 条${hasGoldShadow ? ` · 金边鱼影 ${s!.gold_catches} 条` : ''}`
@@ -904,7 +904,7 @@ export function FishingReportPanel({
                               )}
                               {hasPurpleFish && (
                                 <span
-                                  className="h-1.5 w-1.5 rounded-full bg-purple-500"
+                                  className="h-1 w-1 sm:h-1.5 sm:w-1.5 rounded-full bg-purple-500"
                                   title={`当日紫色品质 ${rc.purple} 条`}
                                 />
                               )}

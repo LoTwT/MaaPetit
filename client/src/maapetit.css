@@ -1304,6 +1304,38 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   outline-offset: 2px;
 }
 
+@media (max-width: 767px) {
+  .mp-page-header {
+    height: 52px;
+    padding: 0 12px;
+    gap: 8px;
+  }
+
+  .mp-page-header-left {
+    gap: 8px;
+  }
+
+  .mp-page-header-right {
+    gap: 6px;
+  }
+
+  .mp-page-title {
+    font-size: 16px;
+    line-height: 22px;
+  }
+
+  .mp-tabs {
+    height: 44px;
+    gap: 14px;
+  }
+
+  .mp-touch-no-callout {
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .task-running-indicator, .task-item-running, .animate-bell-shake,
   .animate-pulse-glow-accent { animation: none; }

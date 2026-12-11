@@ -241,7 +241,7 @@ export function ConnectionPanel({
     void startGlobalCallbackListener().catch(() => {});
   }, []);
 
-  // 点击外部关闭下拉框
+  // 点击外部或按 Escape / 方向键操作下拉框（捕获阶段消费 Escape，避免直接关闭父级连接 Sheet）
   useEffect(() => {
     if (!showDeviceDropdown && !showResourceDropdown) return;
 
@@ -264,8 +264,47 @@ export function ConnectionPanel({
       }
     };
 
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (showDeviceDropdown) {
+          setShowDeviceDropdown(false);
+          deviceDropdownRef.current?.focus();
+        }
+        if (showResourceDropdown) {
+          setShowResourceDropdown(false);
+          resourceDropdownRef.current?.focus();
+        }
+        return;
+      }
+
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        const menuEl = showDeviceDropdown ? deviceMenuRef.current : resourceMenuRef.current;
+        if (!menuEl) return;
+        const buttons = Array.from(menuEl.querySelectorAll<HTMLButtonElement>('button:not([disabled])'));
+        if (buttons.length === 0) return;
+        e.preventDefault();
+        const active = document.activeElement as HTMLButtonElement | null;
+        const currentIdx = active ? buttons.indexOf(active) : -1;
+        const nextIdx =
+          e.key === 'ArrowDown'
+            ? currentIdx < 0 || currentIdx >= buttons.length - 1
+              ? 0
+              : currentIdx + 1
+            : currentIdx <= 0
+              ? buttons.length - 1
+              : currentIdx - 1;
+        buttons[nextIdx]?.focus();
+      }
+    };
+
     document.addEventListener('mousedown', handleClickOutside);
-    return () => document.removeEventListener('mousedown', handleClickOutside);
+    document.addEventListener('keydown', handleKeyDown, true);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+      document.removeEventListener('keydown', handleKeyDown, true);
+    };
   }, [showDeviceDropdown, showResourceDropdown]);
 
   // 获取当前实例 ID
