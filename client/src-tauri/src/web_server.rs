@@ -225,32 +225,68 @@ struct LanAddress {
     name: String,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum AddressTier {
+    EthernetOrWifi,
+    UnknownPrivate,
+    VirtualPrivate,
+    Other,
+    LinkLocalOrTest,
+}
+
+impl LanAddress {
+    fn tier(&self) -> AddressTier {
+        let ip = self.ip;
+        if !ip.is_private() {
+            return if ip.is_link_local()
+                || ip.is_documentation()
+                || matches!(ip.octets(), [198, 18 | 19, ..])
+            {
+                AddressTier::LinkLocalOrTest
+            } else {
+                AddressTier::Other
+            };
+        }
+
+        // sysinfo 只提供接口名，名称仅用于推荐，不据此排除任何网卡。
+        let name = self.name.trim().to_ascii_lowercase();
+        if [
+            "vethernet", "veth", "hyper-v", "wsl", "vmware", "vmnet", "vbox",
+            "virtualbox", "docker", "br-", "virbr", "tun", "tap", "wireguard",
+        ]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+            || name.contains("virtual")
+        {
+            return AddressTier::VirtualPrivate;
+        }
+        if [
+            "ethernet", "以太网", "乙太網路", "wi-fi", "wifi", "wlan", "无线局域网",
+            "eth", "enp", "eno", "ens", "enx", "wlp", "wlx",
+        ]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+        {
+            return AddressTier::EthernetOrWifi;
+        }
+        AddressTier::UnknownPrivate
+    }
+}
+
 fn rank_addresses(mut addresses: Vec<LanAddress>, route: Option<Ipv4Addr>) -> Vec<LanAddress> {
     // Windows 上 sysinfo 会跳过无硬件地址的网卡，补回可确认的出口地址。
     if let Some(ip) = route.filter(|ip| !addresses.iter().any(|a| a.ip == *ip)) {
-        addresses.push(LanAddress { ip, name: String::new() });
+        addresses.push(LanAddress {
+            ip,
+            name: String::new(),
+        });
     }
     addresses.retain(|a| !a.ip.is_loopback() && (1..224).contains(&a.ip.octets()[0]));
     // 出口可能是 TUN。仅在同一优先级内优先选出口地址。
-    let priority = |ip: Ipv4Addr| {
-        let tier = if ip.is_private() {
-            0
-        } else if ip.is_link_local()
-            || ip.is_documentation()
-            || matches!(ip.octets(), [198, 18 | 19, ..])
-        {
-            2
-        } else {
-            1
-        };
-        (tier, Some(ip) != route, ip)
-    };
-    addresses.sort_by(|a, b| {
-        priority(a.ip)
-            .cmp(&priority(b.ip))
-            .then_with(|| a.name.cmp(&b.name))
-    });
-    addresses.dedup_by_key(|a| a.ip);
+    addresses.sort_by_cached_key(|a| (a.tier(), Some(a.ip) != route, a.ip, a.name.clone()));
+    // 同一 IP 出现在不同优先级时可能不相邻，只保留排名最高的接口。
+    let mut seen = std::collections::HashSet::new();
+    addresses.retain(|a| seen.insert(a.ip));
     addresses
 }
 
@@ -282,6 +318,44 @@ pub fn web_server_info() -> WebServerInfo {
 #[cfg(test)]
 mod address_tests {
     use super::*;
+
+    fn address(name: &str, ip: &str) -> LanAddress {
+        LanAddress {
+            name: name.to_owned(),
+            ip: ip.parse().unwrap(),
+        }
+    }
+
+    #[test]
+    fn ethernet_precedes_vethernet_even_when_the_virtual_adapter_is_the_route() {
+        for route in [None, Some(Ipv4Addr::new(172, 20, 0, 1))] {
+            let ranked = rank_addresses(
+                vec![
+                    address("vEthernet (WSL)", "172.20.0.1"),
+                    address("以太网", "192.168.1.5"),
+                    address("Office", "10.0.0.1"),
+                ],
+                route,
+            );
+            let names: Vec<_> = ranked.iter().map(|a| a.name.as_str()).collect();
+            assert_eq!(names, ["以太网", "Office", "vEthernet (WSL)"]);
+        }
+    }
+
+    #[test]
+    fn physical_adapters_use_route_before_ip_and_keep_the_best_duplicate() {
+        let ranked = rank_addresses(
+            vec![
+                address("docker0", "172.18.0.5"),
+                address("enp3s0", "10.0.0.2"),
+                address("Wi-Fi", "172.18.0.5"),
+                address("VMware Network Adapter VMnet8", "192.168.0.1"),
+            ],
+            Some(Ipv4Addr::new(172, 18, 0, 5)),
+        );
+        let names: Vec<_> = ranked.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["Wi-Fi", "enp3s0", "VMware Network Adapter VMnet8"]);
+    }
 
     #[test]
     fn recovers_missing_route_but_never_offers_loopback() {
