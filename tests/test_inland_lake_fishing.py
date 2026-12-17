@@ -4253,12 +4253,15 @@ class InlandPatrolOscillationRegressionTests(unittest.TestCase):
         self.assertEqual(len(strict_confirm_masks), 1)
         self.assertIs(strict_confirm_masks[0], water)
 
-    def test_return_to_white_line_skips_pre_pulse_plan_and_scales_first_pulse(self) -> None:
+    def test_return_to_white_line_uses_measured_line_dist_and_stops_on_overshoot(self) -> None:
         frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+        rt = SimpleNamespace(stopped=False, capture=lambda: frame, sleep=lambda _s: None, log=lambda *_a, **_kw: None)
+
+        # 1. With measured off-line distance 170px (> 80px), skips pre-pulse plan and scales first pulse (<=0.46s).
         plan_calls = 0
         pulse_durs: list[float] = []
 
-        def _plan(_img: np.ndarray) -> ilf.LineContour2DPlan:
+        def _plan_on_line(_img: np.ndarray) -> ilf.LineContour2DPlan:
             nonlocal plan_calls
             plan_calls += 1
             return ilf.LineContour2DPlan(
@@ -4266,27 +4269,76 @@ class InlandPatrolOscillationRegressionTests(unittest.TestCase):
                 dist_to_line_px=20.0, reach_px=220.0, at_dead_end=False,
             )
 
-        rt = SimpleNamespace(stopped=False, capture=lambda: frame, sleep=lambda _s: None, log=lambda *_a, **_kw: None)
-        approach = ilf._ShoreApproachResult(
-            target=None, frame=frame, keys=("left",), moved_pulses=2, cum_dx=180.0, cum_dy=0.0, hit_airwall=True,
+        approach_far = ilf._ShoreApproachResult(
+            target=None, frame=frame, keys=("left",), moved_pulses=2, cum_dx=180.0, cum_dy=0.0,
+            hit_airwall=True, last_line_dist_px=170.0,
         )
         with (
             patch.object(ilf, "_hold_keys_pulse", side_effect=lambda _ad, _ks, d: pulse_durs.append(d)),
             patch.object(ilf, "_measure_ground_shift_px", return_value=(-175.0, 0.0)),
         ):
             ilf._return_to_white_line(
-                rt, _PopupAdapterStub(), approach,  # type: ignore[arg-type]
-                plan_line_fn=_plan, skip_zones=[],
+                rt, _PopupAdapterStub(), approach_far,  # type: ignore[arg-type]
+                plan_line_fn=_plan_on_line, skip_zones=[],
             )
-        # Skipped pre-pulse-0 plan_line_fn (only 1 call after pulse 0, instead of 2) and scaled first pulse > 0.34s!
         self.assertEqual(plan_calls, 1)
         self.assertEqual(len(pulse_durs), 1)
         self.assertGreater(pulse_durs[0], ilf.SHORE_RETURN_FIRST_PULSE_S)
-        self.assertLessEqual(pulse_durs[0], 0.54)
+        self.assertLessEqual(pulse_durs[0], 0.46)
 
-    def test_shore_approach_abort_records_skip_zone_to_prevent_repeated_walk(self) -> None:
+        # 2. Without confirmed off-line evidence (last_line_dist_px=None) when already near line (30px):
+        #    keeps pre-pulse check and exits with 0 pulses instead of stepping across the white line!
+        plan_calls_near = 0
+        pulses_near: list[float] = []
+
+        def _plan_near(_img: np.ndarray) -> ilf.LineContour2DPlan:
+            nonlocal plan_calls_near
+            plan_calls_near += 1
+            return ilf.LineContour2DPlan(
+                found=True, bearing_deg=0.0, preview_bearing_deg=0.0,
+                dist_to_line_px=30.0, reach_px=220.0, at_dead_end=False,
+            )
+
+        approach_near = ilf._ShoreApproachResult(
+            target=None, frame=frame, keys=("left",), moved_pulses=1, cum_dx=80.0, cum_dy=0.0,
+            hit_airwall=True, last_line_dist_px=None,
+        )
+        with patch.object(ilf, "_hold_keys_pulse", side_effect=lambda _ad, _ks, d: pulses_near.append(d)):
+            ilf._return_to_white_line(
+                rt, _PopupAdapterStub(), approach_near,  # type: ignore[arg-type]
+                plan_line_fn=_plan_near, skip_zones=[],
+            )
+        self.assertEqual(plan_calls_near, 1)
+        self.assertEqual(pulses_near, [])
+
+        # 3. If pulse 0 overshoots past the white line (dist jumps 90px -> 125px), stops immediately without walking further away!
+        pulses_over: list[float] = []
+        dists = iter([125.0, 190.0, 255.0])
+
+        def _plan_diverging(_img: np.ndarray) -> ilf.LineContour2DPlan:
+            return ilf.LineContour2DPlan(
+                found=True, bearing_deg=0.0, preview_bearing_deg=0.0,
+                dist_to_line_px=next(dists, 260.0), reach_px=220.0, at_dead_end=False,
+            )
+
+        approach_over = ilf._ShoreApproachResult(
+            target=None, frame=frame, keys=("left",), moved_pulses=2, cum_dx=100.0, cum_dy=0.0,
+            hit_airwall=True, last_line_dist_px=90.0,
+        )
+        with (
+            patch.object(ilf, "_hold_keys_pulse", side_effect=lambda _ad, _ks, d: pulses_over.append(d)),
+            patch.object(ilf, "_measure_ground_shift_px", return_value=(-100.0, 0.0)),
+        ):
+            ilf._return_to_white_line(
+                rt, _PopupAdapterStub(), approach_over,  # type: ignore[arg-type]
+                plan_line_fn=_plan_diverging, skip_zones=[],
+            )
+        self.assertEqual(len(pulses_over), 1)
+
+    def test_shore_approach_abort_shifts_skip_zone_through_partial_return_and_avoids_stale_mask(self) -> None:
         from ._fishing_fakes import FakeRuntime
 
+        # 1. Partial return (-50px after +180px approach) shifts skip_zone from 360+180=540 to 490!
         fish = FishShadow(
             cx=360, cy=320, area_px=900, peak_contrast=75, box=(330, 300, 60, 40),
             dist_to_player=280, is_gold=False, source="ai_fish",
@@ -4295,17 +4347,20 @@ class InlandPatrolOscillationRegressionTests(unittest.TestCase):
         runtime = FakeRuntime()
         skip_zones: list[ilf.SkipZone] = []
         aborted_approach = ilf._ShoreApproachResult(
-            target=None, frame=runtime.frames[0], keys=("left",), moved_pulses=1, cum_dx=95.0, cum_dy=0.0,
-            hit_airwall=True, water_mask=water, water_mask_ready=True,
+            target=None, frame=runtime.frames[0], keys=("left",), moved_pulses=2, cum_dx=180.0, cum_dy=0.0,
+            hit_airwall=True, water_mask=water, water_mask_ready=True, last_line_dist_px=150.0,
         )
+        return_shifts = iter([(-50.0, 0.0), (0.0, 0.0), (0.0, 0.0)])
         with (
             patch.object(ilf, "_approach_shore_airwall", return_value=aborted_approach),
-            patch.object(ilf, "_return_to_white_line") as ret_back,
+            patch.object(ilf, "_hold_keys_pulse"),
+            patch.object(ilf, "_measure_ground_shift_px", side_effect=lambda _a, _b: next(return_shifts, (0.0, 0.0))),
         ):
             status, _ = ilf._run_confirmed_school_session(
                 runtime, _PopupAdapterStub(), SimpleNamespace(restore_pitch_quick=lambda *_: None),  # type: ignore[arg-type]
                 initial_target=fish, initial_frame=runtime.frames[0], water_mask=water, approach_shore=True,
-                segment_frame=lambda _f: None, plan_frame=lambda _f: None,  # type: ignore[arg-type]
+                segment_frame=lambda _f: None,
+                plan_frame=lambda _f: ilf.LineContour2DPlan(True, 0.0, 0.0, 100.0, 220.0, False),
                 detect_fish=lambda _f: [], detect_fish_with_water=lambda _f, _w: [],
                 c_vision=None, f_vision=None, detector=None, fd_vision=None,  # type: ignore[arg-type]
                 adaptive_tracker=None, stop_ctrl=SimpleNamespace(check=lambda _: None, timed_stop=lambda: None),  # type: ignore[arg-type]
@@ -4315,9 +4370,57 @@ class InlandPatrolOscillationRegressionTests(unittest.TestCase):
                 auto_eat=False, record_harvest=False, footprints_vision=None, footprints_state=None,  # type: ignore[arg-type]
             )
         self.assertEqual(status, "continue")
-        ret_back.assert_called_once()
         self.assertEqual(len(skip_zones), 1)
-        self.assertEqual((skip_zones[0][0], skip_zones[0][1]), (360, 320))
+        self.assertAlmostEqual(skip_zones[0][0], 490.0, places=1)
+        self.assertAlmostEqual(skip_zones[0][1], 320.0, places=1)
+
+        # 2. Early-return already-at-edge must NOT mark pre-confirm patrol water_mask as ready for the confirm frame.
+        edge_water = np.zeros((720, 1280), dtype=np.uint8)
+        edge_water[300:460, 560:720] = 255
+        near_fish = FishShadow(
+            cx=640, cy=360, area_px=900, peak_contrast=75, box=(610, 340, 60, 40),
+            dist_to_player=100, is_gold=False, source="ai_fish",
+        )
+        res_edge = ilf._approach_shore_airwall(
+            runtime, _PopupAdapterStub(), near_fish, runtime.frames[0],  # type: ignore[arg-type]
+            detect_fish=lambda _f: [near_fish],
+            plan_line_fn=lambda _f: ilf.LineContour2DPlan(True, 0.0, 0.0, 20.0, 220.0, False),
+            target_quality="all", skip_zones=[], water_mask=edge_water,
+        )
+        self.assertTrue(res_edge.hit_airwall)
+        self.assertFalse(res_edge.water_mask_ready)
+
+        # 3. F1: Soft stall (5<=step_dist<9) hitting water edge reuses the stall-check segmentation without duplicating it.
+        seg_calls = 0
+        f0 = np.full((720, 1280, 3), 10, dtype=np.uint8)
+        f1 = np.full((720, 1280, 3), 20, dtype=np.uint8)
+        f2 = np.full((720, 1280, 3), 30, dtype=np.uint8)
+        caps = iter([f1, f2])
+        rt_f1 = SimpleNamespace(stopped=False, capture=lambda: next(caps, f2), sleep=lambda _s: None, log=lambda *_a, **_kw: None)
+        far_water = np.zeros((720, 1280), dtype=np.uint8)
+        far_water[100:260, 200:400] = 255
+
+        def _seg_once(_img: np.ndarray) -> InlandSegResult:
+            nonlocal seg_calls
+            seg_calls += 1
+            return InlandSegResult(np.zeros_like(edge_water), edge_water, 0, int(np.count_nonzero(edge_water)))
+
+        shifts = iter([(45.0, 0.0), (6.0, 0.0)])  # pulse 0 moves 45px, pulse 1 soft-stalls 6px at water edge
+        with (
+            patch.object(ilf, "_hold_keys_pulse"),
+            patch.object(ilf, "_measure_ground_shift_px", side_effect=lambda _a, _b: next(shifts, (0.0, 0.0))),
+        ):
+            res_f1 = ilf._approach_shore_airwall(
+                rt_f1, _PopupAdapterStub(), fish, f0,  # type: ignore[arg-type]
+                detect_fish=lambda _f: [fish],
+                plan_line_fn=lambda _f: ilf.LineContour2DPlan(True, 0.0, 0.0, 110.0, 220.0, False),
+                target_quality="all", skip_zones=[], water_mask=far_water,
+                segment_frame=_seg_once,
+                detect_fish_with_water=lambda _f, _w: [fish],
+            )
+        self.assertTrue(res_f1.hit_airwall)
+        self.assertTrue(res_f1.water_mask_ready)
+        self.assertEqual(seg_calls, 1)
 
     def test_emit_inland_telemetry_splits_phase_timings_within_width_and_guards_failed_stop_reason(self) -> None:
         from maapetit.agent import telemetry as telemetry_mod

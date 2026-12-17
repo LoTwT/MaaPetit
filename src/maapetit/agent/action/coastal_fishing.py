@@ -5694,7 +5694,16 @@ class CoastalFishingAction(CustomAction):
             if not runtime.stopped and last_patrol_frame is not None:
                 _brake_live_sprint()
             sprint_sync.last_toggled_frame = None
-            interrupted = eat_metrics.blocked or bool(network_error_reason) or overlay_blocked or no_catch_stopped or pier_recovery_failed or coast_search_failed
+            interrupted = (
+                eat_metrics.blocked
+                or bool(network_error_reason)
+                or overlay_blocked
+                or no_catch_stopped
+                or pier_recovery_failed
+                or coast_search_failed
+                or unhandled_exc is not None
+                or (not run_succeeded and not runtime.stopped)
+            )
             if stats_tracker is not None:
                 stats_tracker.finish(
                     status="stopped" if runtime.stopped else "interrupted" if interrupted else "completed",
