@@ -3396,16 +3396,159 @@ class CoastalVision:
         *,
         hint_xy: tuple[int, int] | None = None,
         vertical_scale: float = 1.0,
+        prefer_red: bool = False,
     ) -> CastReticle | None:
         """Locate and classify the fishing cast reticle."""
         if vertical_scale != self._template_vertical_scale:
             self._load_templates(vertical_scale)
         h, w = bgr.shape[:2]
         hud = _cast_hud_mask(h, w)
+        ret_ai = get_reticle_classifier()
+        min_red_px = (90 if ret_ai is not None else 120) * vertical_scale
+        min_red_fill = 0.032 if ret_ai is not None else 0.042
+        max_red_aspect = 1.68 if ret_ai is not None else 1.55
 
-        # Fast path A: when previous reticle position is known, only run HSV + highpass +
-        # scale-prioritized template match inside a local 360x280 crop (~5 ms vs ~225 ms!).
-        if self._bobber_templates and hint_xy is not None:
+        def _scan_red_mask(
+            red_mask: Frame,
+            *,
+            offset_x: int,
+            offset_y: int,
+            require_ai: bool = False,
+        ) -> tuple[CastReticle | None, bool]:
+            ch, cw = red_mask.shape[:2]
+            if int(cv2.countNonZero(red_mask)) < min_red_px:
+                return (None, False)
+            dil_r = cv2.dilate(red_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
+            num_r, _, stats_r, _ = cv2.connectedComponentsWithStats(dil_r)
+            had_oversized = False
+            for lbl in range(1, num_r):
+                x, y, bw, bh, _ = stats_r[lbl]
+                if bw > 130 or bh / vertical_scale > 115:
+                    had_oversized = True
+                    continue
+                if not (42 <= bw <= 130 and 32 <= bh / vertical_scale <= 115):
+                    continue
+                aspect = bw * vertical_scale / max(1, bh)
+                if not (0.85 <= aspect <= max_red_aspect):
+                    continue
+                sub = red_mask[y : y + bh, x : x + bw]
+                px = int(cv2.countNonZero(sub))
+                if px > 2200 * vertical_scale:
+                    had_oversized = True
+                    continue
+                fill_ratio = px / float(bw * bh)
+                if not (min_red_px <= px <= 2200 * vertical_scale and min_red_fill <= fill_ratio <= 0.34):
+                    continue
+                rcx = x + bw / 2.0
+                rcy = y + bh / 2.0
+                rx_e = bw * 0.40
+                ry_e = bh * 0.40
+                ring_hits = 0
+                mid_hits = 0
+                for c_th, s_th in zip(_RED_COS, _RED_SIN):
+                    px1 = int(round(rcx + rx_e * float(c_th)))
+                    py1 = int(round(rcy + ry_e * float(s_th)))
+                    if (
+                        0 <= px1 < cw
+                        and 0 <= py1 < ch
+                        and np.any(red_mask[max(0, py1 - 2) : py1 + 3, max(0, px1 - 2) : px1 + 3] > 0)
+                    ):
+                        ring_hits += 1
+                    px2 = int(round(rcx + rx_e * 0.52 * float(c_th)))
+                    py2 = int(round(rcy + ry_e * 0.52 * float(s_th)))
+                    if 0 <= px2 < cw and 0 <= py2 < ch and red_mask[py2, px2] > 0:
+                        mid_hits += 1
+                cx_i = int(round(rcx))
+                cy_i = int(round(rcy))
+                cy_pad = max(6, int(round(10 * vertical_scale)))
+                center_px = int(
+                    cv2.countNonZero(
+                        red_mask[
+                            max(0, cy_i - cy_pad) : min(ch, cy_i + cy_pad + 1),
+                            max(0, cx_i - 12) : min(cw, cx_i + 13),
+                        ]
+                    )
+                )
+                cx_full = cx_i + offset_x
+                cy_full = cy_i + offset_y
+                if ret_ai is not None:
+                    if ring_hits >= 11 and mid_hits <= 9 and center_px >= 6 * vertical_scale:
+                        cls = ret_ai.classify(bgr, cx_full, cy_full, vertical_scale=vertical_scale)
+                        if cls is not None:
+                            if cls.label == "red" and cls.confidence >= 0.70:
+                                return (
+                                    CastReticle(
+                                        state="red",
+                                        cx=cx_full,
+                                        cy=cy_full,
+                                        score=cls.confidence,
+                                        coverage=ring_hits / 36.0,
+                                        transitions=mid_hits,
+                                        inner_bright=px,
+                                    ),
+                                    had_oversized,
+                                )
+                            continue
+                if (not require_ai) and ring_hits >= 16 and mid_hits <= 6 and center_px >= 12 * vertical_scale:
+                    return (
+                        CastReticle(
+                            state="red",
+                            cx=cx_full,
+                            cy=cy_full,
+                            score=fill_ratio,
+                            coverage=ring_hits / 36.0,
+                            transitions=mid_hits,
+                            inner_bright=px,
+                        ),
+                        had_oversized,
+                    )
+            return (None, had_oversized)
+
+        def _detect_red_in_region(
+            reg_bgr: Frame,
+            reg_hsv: Frame,
+            reg_hud: Frame,
+            offset_x: int,
+            offset_y: int,
+        ) -> CastReticle | None:
+            red = (
+                ((reg_hsv[:, :, 0] <= 8) | (reg_hsv[:, :, 0] >= 172))
+                & (reg_hsv[:, :, 1] >= 120)
+                & (reg_hsv[:, :, 2] >= 150)
+            ).astype(np.uint8) * 255
+            red[reg_hud > 0] = 0
+            red_hit, had_oversized = _scan_red_mask(
+                red, offset_x=offset_x, offset_y=offset_y, require_ai=False
+            )
+            if red_hit is not None:
+                return red_hit
+            if had_oversized and ret_ai is not None:
+                b_ch = reg_bgr[:, :, 0].astype(np.int16)
+                g_ch = reg_bgr[:, :, 1].astype(np.int16)
+                r_ch = reg_bgr[:, :, 2].astype(np.int16)
+                red_prom = np.clip(r_ch - np.maximum(g_ch, b_ch), 0, 255).astype(np.uint8)
+                red_th = cv2.morphologyEx(
+                    red_prom,
+                    cv2.MORPH_TOPHAT,
+                    cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15)),
+                )
+                red_local = (
+                    (red_th >= 22)
+                    & ((reg_hsv[:, :, 0] <= 10) | (reg_hsv[:, :, 0] >= 170))
+                    & (reg_hsv[:, :, 1] >= 100)
+                    & (reg_hsv[:, :, 2] >= 130)
+                ).astype(np.uint8) * 255
+                red_local[reg_hud > 0] = 0
+                red_hit_local, _ = _scan_red_mask(
+                    red_local, offset_x=offset_x, offset_y=offset_y, require_ai=True
+                )
+                if red_hit_local is not None:
+                    return red_hit_local
+            return None
+
+        # Fast path A: when previous reticle position is known, check both white bobber and
+        # red land ring inside a local 360x280 crop before falling back to full-frame scans.
+        if not prefer_red and hint_xy is not None:
             hx, hy = int(hint_xy[0]), int(hint_xy[1])
             x0 = max(0, hx - 180)
             y0 = max(0, hy - 140)
@@ -3414,26 +3557,36 @@ class CoastalVision:
             if (x1 - x0) >= 80 and (y1 - y0) >= 80:
                 sub_bgr = bgr[y0:y1, x0:x1]
                 sub_hsv = cv2.cvtColor(sub_bgr, cv2.COLOR_BGR2HSV)
-                sub_hp = whiteness_highpass(sub_hsv)
-                sub_hp[hud[y0:y1, x0:x1] > 0] = 0
-                local_best = self._match_bobber_in_crop(
-                    sub_hp, x0, y0, fast_scale=self._last_bobber_scale
-                )
-                if local_best is not None and local_best[0] >= _BOBBER_MATCH_THRESHOLD:
-                    score, scale, cx, cy = local_best
-                    # Expand ring check ROI slightly if matched near local crop edge.
-                    if (cx - x0) >= 95 and (x1 - cx) >= 95 and (cy - y0) >= 95 and (y1 - cy) >= 95:
-                        hit_ret = self._classify_bobber_ring(sub_hsv, x0, y0, score, scale, cx, cy)
-                    else:
-                        rx0, ry0 = max(0, cx - 105), max(0, cy - 105)
-                        rx1, ry1 = min(w, cx + 105), min(h, cy + 105)
-                        ring_hsv = cv2.cvtColor(bgr[ry0:ry1, rx0:rx1], cv2.COLOR_BGR2HSV)
-                        hit_ret = self._classify_bobber_ring(ring_hsv, rx0, ry0, score, scale, cx, cy)
-                    hit_ret = self._refine_white_reticle(bgr, hit_ret, score, scale, cx, cy, vertical_scale)
-                    if hit_ret is not None:
-                        return hit_ret
+                sub_hud = hud[y0:y1, x0:x1]
+                if self._bobber_templates:
+                    sub_hp = whiteness_highpass(sub_hsv)
+                    sub_hp[sub_hud > 0] = 0
+                    local_best = self._match_bobber_in_crop(
+                        sub_hp, x0, y0, fast_scale=self._last_bobber_scale
+                    )
+                    if local_best is not None and local_best[0] >= _BOBBER_MATCH_THRESHOLD:
+                        score, scale, cx, cy = local_best
+                        # Expand ring check ROI slightly if matched near local crop edge.
+                        if (cx - x0) >= 95 and (x1 - cx) >= 95 and (cy - y0) >= 95 and (y1 - cy) >= 95:
+                            hit_ret = self._classify_bobber_ring(sub_hsv, x0, y0, score, scale, cx, cy)
+                        else:
+                            rx0, ry0 = max(0, cx - 105), max(0, cy - 105)
+                            rx1, ry1 = min(w, cx + 105), min(h, cy + 105)
+                            ring_hsv = cv2.cvtColor(bgr[ry0:ry1, rx0:rx1], cv2.COLOR_BGR2HSV)
+                            hit_ret = self._classify_bobber_ring(ring_hsv, rx0, ry0, score, scale, cx, cy)
+                        hit_ret = self._refine_white_reticle(bgr, hit_ret, score, scale, cx, cy, vertical_scale)
+                        if hit_ret is not None:
+                            return hit_ret
+                local_red = _detect_red_in_region(sub_bgr, sub_hsv, sub_hud, x0, y0)
+                if local_red is not None:
+                    return local_red
 
         hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+
+        if prefer_red:
+            red_first = _detect_red_in_region(bgr, hsv, hud, 0, 0)
+            if red_first is not None:
+                return red_first
 
         # 1. Full-frame 0.5x coarse-to-fine bobber match + elliptical ring continuity check.
         if self._bobber_templates:
@@ -3482,133 +3635,11 @@ class CoastalVision:
                 if hit_ret is not None:
                     return hit_ret
 
+        if prefer_red:
+            return None
+
         # 2. Hollow red invalid cast indicator on dry land (rejects solid red lanterns/props).
-        ret_ai = get_reticle_classifier()
-        min_red_px = (90 if ret_ai is not None else 120) * vertical_scale
-        min_red_fill = 0.032 if ret_ai is not None else 0.042
-        max_red_aspect = 1.68 if ret_ai is not None else 1.55
-
-        def _scan_red_mask(red_mask: Frame, *, require_ai: bool = False) -> tuple[CastReticle | None, bool]:
-            if int(cv2.countNonZero(red_mask)) < min_red_px:
-                return (None, False)
-            dil_r = cv2.dilate(red_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
-            num_r, _, stats_r, _ = cv2.connectedComponentsWithStats(dil_r)
-            had_oversized = False
-            for lbl in range(1, num_r):
-                x, y, bw, bh, _ = stats_r[lbl]
-                if bw > 130 or bh / vertical_scale > 115:
-                    had_oversized = True
-                    continue
-                if not (42 <= bw <= 130 and 32 <= bh / vertical_scale <= 115):
-                    continue
-                aspect = bw * vertical_scale / max(1, bh)
-                if not (0.85 <= aspect <= max_red_aspect):
-                    continue
-                sub = red_mask[y : y + bh, x : x + bw]
-                px = int(cv2.countNonZero(sub))
-                if px > 2200 * vertical_scale:
-                    had_oversized = True
-                    continue
-                fill_ratio = px / float(bw * bh)
-                if not (min_red_px <= px <= 2200 * vertical_scale and min_red_fill <= fill_ratio <= 0.34):
-                    continue
-                rcx = x + bw / 2.0
-                rcy = y + bh / 2.0
-                rx_e = bw * 0.40
-                ry_e = bh * 0.40
-                ring_hits = 0
-                mid_hits = 0
-                for c_th, s_th in zip(_RED_COS, _RED_SIN):
-                    px1 = int(round(rcx + rx_e * float(c_th)))
-                    py1 = int(round(rcy + ry_e * float(s_th)))
-                    if (
-                        0 <= px1 < w
-                        and 0 <= py1 < h
-                        and np.any(red_mask[max(0, py1 - 2) : py1 + 3, max(0, px1 - 2) : px1 + 3] > 0)
-                    ):
-                        ring_hits += 1
-                    px2 = int(round(rcx + rx_e * 0.52 * float(c_th)))
-                    py2 = int(round(rcy + ry_e * 0.52 * float(s_th)))
-                    if 0 <= px2 < w and 0 <= py2 < h and red_mask[py2, px2] > 0:
-                        mid_hits += 1
-                cx_i = int(round(rcx))
-                cy_i = int(round(rcy))
-                cy_pad = max(6, int(round(10 * vertical_scale)))
-                center_px = int(
-                    cv2.countNonZero(
-                        red_mask[
-                            max(0, cy_i - cy_pad) : min(h, cy_i + cy_pad + 1),
-                            max(0, cx_i - 12) : min(w, cx_i + 13),
-                        ]
-                    )
-                )
-                if ret_ai is not None:
-                    if ring_hits >= 11 and mid_hits <= 9 and center_px >= 6 * vertical_scale:
-                        cls = ret_ai.classify(bgr, cx_i, cy_i, vertical_scale=vertical_scale)
-                        if cls is not None:
-                            if cls.label == "red" and cls.confidence >= 0.70:
-                                return (
-                                    CastReticle(
-                                        state="red",
-                                        cx=cx_i,
-                                        cy=cy_i,
-                                        score=cls.confidence,
-                                        coverage=ring_hits / 36.0,
-                                        transitions=mid_hits,
-                                        inner_bright=px,
-                                    ),
-                                    had_oversized,
-                                )
-                            continue
-                if (not require_ai) and ring_hits >= 16 and mid_hits <= 6 and center_px >= 12 * vertical_scale:
-                    return (
-                        CastReticle(
-                            state="red",
-                            cx=cx_i,
-                            cy=cy_i,
-                            score=fill_ratio,
-                            coverage=ring_hits / 36.0,
-                            transitions=mid_hits,
-                            inner_bright=px,
-                        ),
-                        had_oversized,
-                    )
-            return (None, had_oversized)
-
-        red = (
-            ((hsv[:, :, 0] <= 8) | (hsv[:, :, 0] >= 172))
-            & (hsv[:, :, 1] >= 120)
-            & (hsv[:, :, 2] >= 150)
-        ).astype(np.uint8) * 255
-        red[hud > 0] = 0
-        red_hit, had_oversized = _scan_red_mask(red, require_ai=False)
-        if red_hit is not None:
-            return red_hit
-
-        # Sunset/warm-sand fallback: when large warm orange-red sand merges with the thin crimson
-        # reticle into an oversized connected component, isolate locally prominent thin red strokes
-        # via morphological top-hat and require AI confirmation to prevent false positives.
-        if had_oversized and ret_ai is not None:
-            b_ch = bgr[:, :, 0].astype(np.int16)
-            g_ch = bgr[:, :, 1].astype(np.int16)
-            r_ch = bgr[:, :, 2].astype(np.int16)
-            red_prom = np.clip(r_ch - np.maximum(g_ch, b_ch), 0, 255).astype(np.uint8)
-            red_th = cv2.morphologyEx(
-                red_prom,
-                cv2.MORPH_TOPHAT,
-                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15)),
-            )
-            red_local = (
-                (red_th >= 22)
-                & ((hsv[:, :, 0] <= 10) | (hsv[:, :, 0] >= 170))
-                & (hsv[:, :, 1] >= 100)
-                & (hsv[:, :, 2] >= 130)
-            ).astype(np.uint8) * 255
-            red_local[hud > 0] = 0
-            red_hit_local, _ = _scan_red_mask(red_local, require_ai=True)
-            if red_hit_local is not None:
-                return red_hit_local
-        return None
+        return _detect_red_in_region(bgr, hsv, hud, 0, 0)
 
 
 def detect_runtime_reticle(
@@ -3617,8 +3648,13 @@ def detect_runtime_reticle(
     frame: Frame,
     *,
     hint_xy: tuple[int, int] | None = None,
+    prefer_red: bool = False,
 ) -> CastReticle | None:
     scale = runtime.capture_vertical_scale
+    if prefer_red and isinstance(coastal, CoastalVision):
+        return coastal.detect_cast_reticle(
+            frame, hint_xy=hint_xy, vertical_scale=scale, prefer_red=True
+        )
     return coastal.detect_cast_reticle(frame, hint_xy=hint_xy, vertical_scale=scale)
 
 
@@ -5476,7 +5512,9 @@ def aim_and_cast_reticle(
                 runtime=runtime,
                 servo=servo,
                 evidence=evidence,
-                detect_reticle=_detect_reticle,
+                detect_reticle=lambda img, hint: detect_runtime_reticle(
+                    coastal, runtime, img, hint_xy=hint, prefer_red=True
+                ),
                 move_fn=relative_camera,
                 ocean_side=ocean_side,
                 cancel_direction=cancel_direction,

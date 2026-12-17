@@ -762,6 +762,36 @@ class ReticleServoAndAimFsmTests(unittest.TestCase):
         u_dx, _ = uncal_servo.approach_move(ret, 800, 500, 300.0)
         self.assertLessEqual(abs(u_dx), 360)
 
+    def test_detect_cast_reticle_red_fast_paths_skip_full_frame_bobber_scan(self) -> None:
+        frame = np.full((720, 1280, 3), (60, 120, 60), dtype=np.uint8)
+        # Draw a crisp hollow red ellipse + center mark matching the invalid-cast ring geometry.
+        cv_mod.cv2.ellipse(frame, (640, 420), (34, 24), 0, 0, 360, (15, 15, 245), 2)
+        cv_mod.cv2.circle(frame, (640, 420), 4, (15, 15, 245), -1)
+
+        vision = cv_mod.CoastalVision()
+        with (
+            patch.object(cv_mod, "get_reticle_classifier", return_value=None),
+            patch.object(vision, "_match_bobber_in_crop", wraps=vision._match_bobber_in_crop) as bobber_match,
+        ):
+            # 1. With hint_xy near the red reticle: only local crop bobber check runs, never full-frame.
+            ret_hint = vision.detect_cast_reticle(frame, hint_xy=(650, 425))
+            self.assertIsNotNone(ret_hint)
+            assert ret_hint is not None
+            self.assertEqual(ret_hint.state, "red")
+            self.assertAlmostEqual(ret_hint.cx, 640, delta=6)
+            self.assertAlmostEqual(ret_hint.cy, 420, delta=6)
+            self.assertLessEqual(bobber_match.call_count, 1)
+
+            # 2. With prefer_red=True (cancel-pull path): zero bobber template scans at all.
+            bobber_match.reset_mock()
+            ret_pref = vision.detect_cast_reticle(frame, prefer_red=True)
+            self.assertIsNotNone(ret_pref)
+            assert ret_pref is not None
+            self.assertEqual(ret_pref.state, "red")
+            self.assertAlmostEqual(ret_pref.cx, 640, delta=6)
+            self.assertAlmostEqual(ret_pref.cy, 420, delta=6)
+            bobber_match.assert_not_called()
+
     def test_awaiting_target_steering_step_cancels_when_target_is_lost(self) -> None:
         servo = cv_mod._ReticleServo(cv_mod.CoastalAdaptiveTracker(), vertical_scale=1.0)
         ret = cv_mod.CastReticle("miss", 500, 320, 0.9, 0.4, 8, 50)
