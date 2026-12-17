@@ -4558,6 +4558,7 @@ def _execute_cancel_pull(
         return (True, clear_source)
 
     if (exit_state.abort_triggered or fast_red_release) and evidence.last_ret is not None and evidence.last_ret.state == "red":
+        runtime.log("落点已在不可抛红区，直接松手取消。", detail=True)
         return _ReleaseCancelled(reason=reason, on_red=True, target=target)
 
     # Drag reticle onto dry land (`red`) before release so unreachable casts cancel cleanly.
@@ -4635,18 +4636,30 @@ def _execute_cancel_pull(
         return _ReleaseCancelled(reason=reason, on_red=False, target=target)
 
     land_dir = 1 if ocean_side == "left" else -1
-    # Choose mirrored points well onto dry sand while staying clear of the tool and chat HUD.
-    land_tx = 640 + land_dir * 340
+    # Choose mirrored dry-land waypoints; when `scaled_cancel_pull` is active (flick casts),
+    # fall back to the player's own bank / feet on attempts 2–5 so multi-pond layouts don't
+    # drag 7 times straight into an adjacent pond on the far side of the walkway.
+    far_land_tx = 640 + land_dir * 340
+    near_bank_tx = 640 + land_dir * 110
     max_dx = max(480, min(2200, int(round(260.0 * servo.gain_x)))) if scaled_cancel_pull else 480
     max_dy = max(260, min(1400, int(round(150.0 * servo.gain_y)))) if scaled_cancel_pull else 260
     small_dy = max(150, min(1000, int(round(80.0 * servo.gain_y)))) if scaled_cancel_pull else 150
-    blind_dx = land_dir * (
-        max(260, min(1400, int(round(120.0 * servo.gain_x)))) if scaled_cancel_pull else 260
-    )
+    blind_x_mag = max(260, min(1400, int(round(120.0 * servo.gain_x)))) if scaled_cancel_pull else 260
     blind_dy = max(180, min(1000, int(round(90.0 * servo.gain_y)))) if scaled_cancel_pull else 180
     r_hint = evidence.last_ret
     for attempt in range(7):
-        land_ty = 570 if attempt < 4 else 630
+        if scaled_cancel_pull:
+            if attempt < 2:
+                land_tx, land_ty = far_land_tx, 570
+            elif attempt < 4:
+                land_tx, land_ty = near_bank_tx, 500
+            elif attempt < 6:
+                land_tx, land_ty = 640, 530
+            else:
+                land_tx, land_ty = far_land_tx, 630
+        else:
+            land_tx = far_land_tx
+            land_ty = 570 if attempt < 4 else 630
         if runtime.stopped:
             return _ReleaseStopped(frame=evidence.last_frame)
         if r_hint is not None:
@@ -4658,7 +4671,12 @@ def _execute_cancel_pull(
                 # The near waypoint was still wet. Continue downward in the same lane.
                 drag_dx, drag_dy = 0, small_dy
         else:
-            drag_dx, drag_dy = blind_dx, blind_dy
+            if scaled_cancel_pull and attempt in (3, 4):
+                drag_dx, drag_dy = 0, blind_dy
+            elif scaled_cancel_pull and attempt >= 5:
+                drag_dx, drag_dy = -land_dir * blind_x_mag, blind_dy
+            else:
+                drag_dx, drag_dy = land_dir * blind_x_mag, blind_dy
         chunks = _split_reticle_move(
             drag_dx,
             drag_dy,
@@ -4744,6 +4762,7 @@ def _confirm_verified_hit(
     move_fn: Callable[..., object],
     monotonic_fn: Callable[[], float],
     center_min_offset: float = _COASTAL_CAST_CENTER_MIN_OFFSET,
+    confirm_unseen_hit: bool = False,
 ) -> _VerifiedHitOutcome:
     """Recheck a coastal solid-ring lock before release, nudging once if off-center."""
     cur_target = _phase_target(phase)
@@ -4782,6 +4801,47 @@ def _confirm_verified_hit(
     drift = math.hypot(anchor[0] - preview_xy[0], anchor[1] - preview_xy[1])
     stable_lock = drift <= _COASTAL_CAST_RECHECK_DRIFT
     can_cast_without_detection = stable_lock and relocated is None and not wrong_quality
+    if (
+        confirm_unseen_hit
+        and recheck_ret is not None
+        and recheck_ret.state == "hit"
+        and nearby is None
+        and can_cast_without_detection
+        and monotonic_fn() + 0.12 < aim_deadline
+    ):
+        # When fish_det did not detect a shadow under the ring, confirm the solid lock
+        # persists 65ms later (fast local reticle crop only) so fleeing fish / glint
+        # false locks don't waste a full empty cast.
+        runtime.sleep(_CAST_AIM_STEP_SETTLE_S)
+        if runtime.stopped:
+            return _ExitUserStopped(frame=frame)
+        frame2 = runtime.capture()
+        evidence.last_frame = frame2
+        evidence.last_aim_frame = frame2
+        recheck_ret2 = detect_reticle(frame2, (recheck_ret.cx, recheck_ret.cy))
+        evidence.last_ret = recheck_ret2
+        if abort_check is not None:
+            abort_reason2 = abort_check(frame2, recheck_ret2)
+            if abort_reason2:
+                return _ExitNeedCancelPull(
+                    reason=str(abort_reason2),
+                    abort_triggered=True,
+                    target=cur_target,
+                )
+        if runtime.stopped:
+            return _ExitUserStopped(frame=frame2)
+        if (
+            recheck_ret2 is not None
+            and recheck_ret2.state == "hit"
+            and math.hypot(recheck_ret2.cx - recheck_ret.cx, recheck_ret2.cy - recheck_ret.cy)
+            <= _COASTAL_CAST_RECHECK_DRIFT
+        ):
+            frame = frame2
+            recheck_ret = recheck_ret2
+        else:
+            runtime.log("抛竿前复核：无鱼影白实线二次确认未维持锁定，重新瞄准。", detail=True)
+            recheck_ret = recheck_ret2
+            can_cast_without_detection = False
     if recheck_ret is not None and recheck_ret.state == "hit" and (nearby is not None or can_cast_without_detection):
         confirmed_target = cur_target
         if nearby is not None:
@@ -5371,7 +5431,8 @@ def aim_and_cast_reticle(
                     abort_check=abort_check,
                     move_fn=relative_camera,
                     monotonic_fn=task_time.monotonic,
-                    center_min_offset=38.0 if trace_approach else _COASTAL_CAST_CENTER_MIN_OFFSET,
+                    center_min_offset=32.0 if trace_approach else _COASTAL_CAST_CENTER_MIN_OFFSET,
+                    confirm_unseen_hit=trace_approach,
                 )
                 if not isinstance(recheck_res, _RecheckContinue):
                     loop_exit = recheck_res

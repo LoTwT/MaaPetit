@@ -4516,6 +4516,70 @@ class InlandPatrolOscillationRegressionTests(unittest.TestCase):
         self.assertEqual(recorded[1]["stop_reason"], "failed_unlabeled")
         self.assertEqual(recorded[2]["stop_reason"], "exception:RuntimeError")
 
+    def test_range_retry_switches_to_other_ready_fish_and_approach_fallback_avoids_barrier(self) -> None:
+        # 1. During active RouteRecast, encountering another ready fish (>110px away) must fish it immediately.
+        world = _VirtualTileWorld(
+            {(0, y): "path" for y in range(0, -8, -1)}, start_xy=(0.0, -1.0),
+            axe_equipped=True, enable_camera_yaw=True, camera_yaw_deg=0.0, route_style="line",
+        )
+        far_fish = FishShadow(840, 265, 800, 52, (815, 245, 50, 40), 255)
+        other_fish = FishShadow(430, 380, 800, 52, (405, 360, 50, 40), 220)
+        aimed: list[FishShadow] = []
+
+        def _detect(_frame: np.ndarray) -> list[FishShadow]:
+            if not aimed:
+                return [far_fish]
+            # Original out-of-range fish stays far (not closer), while another ready fish appears on the left!
+            return [far_fish, other_fish]
+
+        def _aim(*_a, initial_target: FishShadow, **_kw):
+            aimed.append(initial_target)
+            if len(aimed) == 1:
+                return AimResult("cancelled", world.capture(), cancel_reason="out_of_range")
+            return AimResult("hit_cast", world.capture(), drop_xy=(430, 380))
+
+        with patch.object(_DummyFishingVision, "tool_tab_ready", True):
+            res = InlandLakeFishingLoopTests._run_world(
+                self,  # type: ignore[arg-type]
+                world,
+                params={"route_end_mode": "stop", "max_catches": 1, "max_grid_steps": 30,
+                        "cast_strategy": "flick_cast", "approach_shore": False, "enable_sprint": False},
+                fish_detector_fn=_detect,
+                aim_side_effect=_aim,
+                reel_side_effect=lambda *_a, **_kw: CastCaught(name="鲤鱼"),
+            )
+        self.assertEqual(res.catches, 1)
+        self.assertEqual(len(aimed), 2)
+        self.assertEqual((aimed[1].cx, aimed[1].cy), (430, 380))
+
+        # 2. _approach_shore_airwall fallback prefers unblocked same-pond fish over a cross-barrier fish.
+        water = np.zeros((720, 1280), dtype=np.uint8)
+        # Same pond on the left of player (640, 450): x=350..560, y=300..500.
+        water[300:500, 350:560] = 255
+        # Far pond on the right across a wide land barrier (>180px land span): x=960..1180, y=300..500.
+        water[300:500, 960:1180] = 255
+        orig_gone = FishShadow(420, 320, 800, 52, (395, 300, 50, 40), 255)
+        blocked_fish = FishShadow(1050, 440, 800, 52, (1025, 420, 50, 40), 410)  # higher priority by Y if barrier ignored!
+        same_pond_fish = FishShadow(450, 420, 800, 52, (425, 400, 50, 40), 192)
+        f0 = np.zeros((720, 1280, 3), dtype=np.uint8)
+        rt_fb = SimpleNamespace(stopped=False, capture=lambda: f0, sleep=lambda _s: None, log=lambda *_a, **_kw: None)
+        seg_res = InlandSegResult(np.zeros_like(water), water, 0, int(np.count_nonzero(water)))
+        with (
+            patch.object(ilf, "_hold_keys_pulse"),
+            patch.object(ilf, "_measure_ground_shift_px", return_value=(0.0, 0.0)),
+        ):
+            res_fb = ilf._approach_shore_airwall(
+                rt_fb, _PopupAdapterStub(), orig_gone, f0,  # type: ignore[arg-type]
+                detect_fish=lambda _f: [blocked_fish, same_pond_fish],
+                plan_line_fn=lambda _f: ilf.LineContour2DPlan(True, 0.0, 0.0, 100.0, 220.0, False),
+                target_quality="all", skip_zones=[], water_mask=None,
+                segment_frame=lambda _f: seg_res,
+                detect_fish_with_water=lambda _f, _w: [blocked_fish, same_pond_fish],
+            )
+        self.assertIsNotNone(res_fb.target)
+        assert res_fb.target is not None
+        self.assertEqual((res_fb.target.cx, res_fb.target.cy), (450, 420))
+
 
 if __name__ == "__main__":
     unittest.main()
