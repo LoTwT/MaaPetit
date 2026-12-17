@@ -922,6 +922,103 @@ class ReticleServoAndAimFsmTests(unittest.TestCase):
         self.assertEqual(len(settle_logs), 2)
         self.assertTrue(settle_logs[1].endswith("结束观察。"))
 
+    def test_fast_cancel_pull_short_circuits_on_red_and_scales_down_pull(self) -> None:
+        frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+        tracker = cv_mod.CoastalAdaptiveTracker()
+        tracker.record_reticle_gain(5.0, 5.0)
+        servo = cv_mod._ReticleServo(tracker, 1.0, flick=True)
+        rt = SimpleNamespace(controller=object(), stopped=False, capture=lambda: frame, sleep=lambda _s: None, log=lambda *_a, **_kw: None)
+
+        # 1. Already on red -> fast_red_release returns immediately without dragging.
+        moves: list[tuple[int, int]] = []
+        ev_red = cv_mod._AimEvidence(last_frame=frame, last_ret=cv_mod.CastReticle("red", 640, 300, 0.9, 0.8, 0, 100))
+        plan_fast = cv_mod._execute_cancel_pull(
+            cv_mod._ExitNeedCancelPull(reason="out_of_range", abort_triggered=False, target=None),
+            runtime=rt,  # type: ignore[arg-type]
+            servo=servo,
+            evidence=ev_red,
+            detect_reticle=lambda *_a: None,
+            move_fn=lambda _c, dx, dy, **_kw: moves.append((dx, dy)),
+            ocean_side="left",
+            cancel_direction="down",
+            verify_fish_before_release=True,
+            quality_policy="all",
+            track_coastal_target=True,
+            fast_red_release=True,
+        )
+        self.assertEqual(plan_fast, cv_mod._ReleaseCancelled(reason="out_of_range", on_red=True, target=None))
+        self.assertEqual(moves, [])
+
+        # 2. Not on red with cancel_direction='down' -> pulls gain-scaled 450 counts split into <=260 chunks.
+        ev_water = cv_mod._AimEvidence(last_frame=frame, last_ret=cv_mod.CastReticle("miss", 640, 200, 0.9, 0.5, 4, 80))
+        plan_pull = cv_mod._execute_cancel_pull(
+            cv_mod._ExitNeedCancelPull(reason="out_of_range", abort_triggered=False, target=None),
+            runtime=rt,  # type: ignore[arg-type]
+            servo=servo,
+            evidence=ev_water,
+            detect_reticle=lambda *_a: cv_mod.CastReticle("red", 640, 420, 0.9, 0.8, 0, 100),
+            move_fn=lambda _c, dx, dy, **_kw: moves.append((dx, dy)),
+            ocean_side=None,
+            cancel_direction="down",
+            verify_fish_before_release=True,
+            quality_policy="all",
+            track_coastal_target=True,
+            fast_red_release=True,
+        )
+        self.assertEqual(plan_pull, cv_mod._ReleaseCancelled(reason="out_of_range", on_red=True, target=None))
+        self.assertEqual(sum(dy for _, dy in moves), 450)
+        self.assertTrue(all(abs(dy) <= 260 for _, dy in moves))
+
+    def test_flick_post_miss_half_pullback_recovers_and_small_offset_skips_center_nudge(self) -> None:
+        frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+        initial = cv_mod.FishShadow(780, 325, 400, 82, (760, 310, 40, 30), 160, False, "ai_fish")
+        tracker = cv_mod.CoastalAdaptiveTracker()
+        tracker.record_reticle_gain(3.3, 3.3)
+        # Start miss -> flick sends (+924, 0) -> 2 frames missing -> pullback sends (-460, 0) -> recovers as hit
+        # with 32px offset (<38px flick center_min_offset) -> casts directly without center nudge!
+        near_fish = cv_mod.FishShadow(780, 325, 400, 82, (760, 310, 40, 30), 160, False, "ai_fish")
+        rings = iter([
+            cv_mod.CastReticle("miss", 500, 325, 0.9, 0.4, 8, 50),  # start
+            None,  # missing #1
+            None,  # missing #2 -> pullback!
+            cv_mod.CastReticle("hit", 748, 325, 0.95, 0.97, 0, 195),  # recovered hit (32px offset)
+            cv_mod.CastReticle("hit", 748, 325, 0.95, 0.97, 0, 195),  # verify recheck -> casts directly!
+        ])
+        moves: list[tuple[int, int]] = []
+        logs: list[str] = []
+        rt = SimpleNamespace(
+            controller=object(),
+            stopped=False,
+            capture_vertical_scale=1.0,
+            capture=lambda: frame,
+            sleep=lambda _s: None,
+            log=lambda msg, **_kw: logs.append(msg),
+            find_text=lambda *_a, **_kw: None,
+        )
+        ad = SimpleNamespace(release=lambda: None, check=lambda: None)
+        cv_stub = SimpleNamespace(detect_cast_reticle=lambda *_a, **_kw: next(rings, None))
+        fv_stub = SimpleNamespace(tool_tab_ready=False, rod_action_ready=False)
+        with (
+            patch("maapetit.agent.fishing_vision.set_left_hold"),
+            patch("maapetit.agent.navigation.controller.relative_camera", side_effect=lambda _c, dx, dy, **_kw: moves.append((dx, dy)) or True),
+        ):
+            res = cv_mod.aim_and_cast_reticle(
+                rt, ad, cv_stub, fv_stub,  # type: ignore[arg-type]
+                mode="strict",
+                initial_target=initial,
+                ocean_side="right",
+                fish_detector=lambda _f: [near_fish],
+                tracker=tracker,
+                verify_fish_before_release=True,
+                predictive_lead=False,
+                direct_first_move=True,
+                unhide_upward_on_miss=True,
+            )
+        self.assertEqual(res.status, "hit_cast")
+        self.assertTrue(any("回拉半程尝试找回" in m for m in logs))
+        self.assertFalse(any("抛竿前收心" in m for m in logs))
+        self.assertTrue(any(dx < 0 and dy == 0 for dx, dy in moves))
+
 
 if __name__ == "__main__":
     unittest.main()

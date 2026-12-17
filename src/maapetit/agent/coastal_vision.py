@@ -4662,6 +4662,7 @@ def _execute_cancel_pull(
     verify_fish_before_release: bool,
     quality_policy: str,
     track_coastal_target: bool,
+    fast_red_release: bool = False,
 ) -> _ReleasePlan:
     """Drag reticle onto dry land (`red`) before release, allowing safe opportunistic hits."""
     reason = exit_state.reason
@@ -4705,17 +4706,27 @@ def _execute_cancel_pull(
             clear_source = True
         return (True, clear_source)
 
-    if exit_state.abort_triggered and evidence.last_ret is not None and evidence.last_ret.state == "red":
+    if (exit_state.abort_triggered or fast_red_release) and evidence.last_ret is not None and evidence.last_ret.state == "red":
         return _ReleaseCancelled(reason=reason, on_red=True, target=target)
 
     # Drag reticle onto dry land (`red`) before release so unreachable casts cancel cleanly.
     # Pull both shoreward and back toward the player's feet so curved beaches & wading
     # positions reach dry land reliably within max cast radius.
     if cancel_direction == "down":
-        for cancel_dx, cancel_dy in [(0, 240)] * 5:
+        pull_dy = (
+            max(240, min(520, int(round(90.0 * servo.gain_y))))
+            if fast_red_release
+            else 240
+        )
+        attempts = 6 if fast_red_release else 5
+        for _ in range(attempts):
             if runtime.stopped:
                 return _ReleaseStopped(frame=evidence.last_frame)
-            move_fn(runtime.controller, cancel_dx, cancel_dy, humanize=False)
+            chunks = _split_reticle_move(0, pull_dy, max_dy_chunk=260)
+            for idx, (cdx, cdy) in enumerate(chunks):
+                if idx:
+                    runtime.sleep(_CAST_CHUNK_GAP_S)
+                move_fn(runtime.controller, cdx, cdy, humanize=False)
             runtime.sleep(0.07)
             chk = runtime.capture()
             evidence.last_frame = chk
@@ -4833,6 +4844,7 @@ def _confirm_verified_hit(
     abort_check: Callable[[Frame, CastReticle | None], str | None] | None,
     move_fn: Callable[..., object],
     monotonic_fn: Callable[[], float],
+    center_min_offset: float = _COASTAL_CAST_CENTER_MIN_OFFSET,
 ) -> _VerifiedHitOutcome:
     """Recheck a coastal solid-ring lock before release, nudging once if off-center."""
     cur_target = _phase_target(phase)
@@ -4878,7 +4890,7 @@ def _confirm_verified_hit(
             edge_dist = math.hypot(edge_x, edge_y)
             if (
                 center_nudges_done == 0
-                and edge_dist >= _COASTAL_CAST_CENTER_MIN_OFFSET
+                and edge_dist >= center_min_offset
                 and monotonic_fn() + _COASTAL_CAST_CENTER_RECHECK_HEADROOM_S < aim_deadline
             ):
                 step = min(_COASTAL_CAST_CENTER_STEP_FRACTION, _COASTAL_CAST_CENTER_MAX_STEP / edge_dist)
@@ -5149,6 +5161,10 @@ def aim_and_cast_reticle(
     cached_ocean: Frame | None = None
     missing_ret_streak = 0
     center_nudges_done = 0
+    red_stuck_streak = 0
+    last_red_gap: float | None = None
+    last_flick_delta: tuple[int, int] | None = None
+    post_flick_pullback_used = False
 
     def _detect_reticle(img: Frame, hint: tuple[int, int] | None = None) -> CastReticle | None:
         return detect_runtime_reticle(coastal, runtime, img, hint_xy=hint)
@@ -5223,15 +5239,31 @@ def aim_and_cast_reticle(
                     if runtime.find_text(NO_STAMINA_KEYWORDS, roi=CENTER_TOAST_ROI, frame=frame, ignore_case=True) is not None:
                         loop_exit = _ExitStaminaExhausted(frame=frame)
                         break
+                # After a large flick, a reticle clipped near the screen edge can disappear on
+                # the first settle frame; pull back half-way once to bring it back into view.
+                if trace_approach and settling and missing_ret_streak == 2 and last_flick_delta is not None:
+                    pb_dx = max(-460, min(460, -last_flick_delta[0] // 2))
+                    pb_dy = max(-260, min(260, -last_flick_delta[1] // 2))
+                    last_flick_delta = None
+                    if pb_dx != 0 or pb_dy != 0:
+                        runtime.log("首段大幅移动后准星短暂丢失，回拉半程尝试找回。", detail=True)
+                        servo.clear_history()
+                        settling = False
+                        post_flick_pullback_used = True
+                        if trial is not None:
+                            trial.rejected = "首段丢失回拉"
+                        relative_camera(runtime.controller, pb_dx, pb_dy, humanize=False)
+                        runtime.sleep(0.08)
+                        continue
                 # On sunken inland ponds, the initial reticle can spawn tucked beneath the overhanging
                 # grass cliff lip at the bottom edge of the pond; nudging the reticle upward reveals it.
-                if unhide_upward_on_miss and not settling and missing_ret_streak in (2, 3, 4):
+                if unhide_upward_on_miss and not settling and not post_flick_pullback_used and missing_ret_streak in (2, 3, 4):
                     if missing_ret_streak == 2:
                         runtime.log("未识别到抛竿落点，疑似被岸边草地遮挡，尝试上移落点显露。", detail=True)
                     relative_camera(runtime.controller, 0, -240, humanize=False)
                     runtime.sleep(0.09)
                     continue
-                if missing_ret_streak >= max_missing:
+                if missing_ret_streak >= (4 if (trace_approach and (settling or post_flick_pullback_used)) else max_missing):
                     runtime.log("按住抛竿后未识别到抛竿落点指示器，取消本次瞄准。", detail=True)
                     loop_exit = _ExitNeedCancelPull(
                         reason="no_reticle",
@@ -5243,6 +5275,7 @@ def aim_and_cast_reticle(
                 continue
 
             missing_ret_streak = 0
+            post_flick_pullback_used = False
             cur_target = _phase_target(phase)
             if debug_hud.is_active():
                 debug_hud.update_fishing(
@@ -5362,6 +5395,26 @@ def aim_and_cast_reticle(
                     detail=True,
                 )
             settling = False
+            last_flick_delta = None
+
+            if trace_approach and ret.state == "red" and cur_target is not None:
+                red_gap = math.hypot(cur_target.x - ret.cx, cur_target.y - ret.cy)
+                if last_red_gap is not None and (last_red_gap - red_gap) < 18.0:
+                    red_stuck_streak += 1
+                else:
+                    red_stuck_streak = 1
+                last_red_gap = red_gap
+                if red_stuck_streak >= 5:
+                    runtime.log("落点持续停留在不可抛红区且未接近目标，提前放弃本次瞄准。", detail=True)
+                    loop_exit = _ExitNeedCancelPull(
+                        reason="out_of_range",
+                        abort_triggered=False,
+                        target=cur_target,
+                    )
+                    break
+            else:
+                red_stuck_streak = 0
+                last_red_gap = None
 
             # Gate incidental gold-target hits before the final release check. Ordinary casts
             # must not be gated against pre-aim coordinates: holding LMB shifts the camera
@@ -5395,6 +5448,7 @@ def aim_and_cast_reticle(
                     abort_check=abort_check,
                     move_fn=relative_camera,
                     monotonic_fn=task_time.monotonic,
+                    center_min_offset=38.0 if trace_approach else _COASTAL_CAST_CENTER_MIN_OFFSET,
                 )
                 if not isinstance(recheck_res, _RecheckContinue):
                     loop_exit = recheck_res
@@ -5516,6 +5570,7 @@ def aim_and_cast_reticle(
             if trace_approach:
                 response = _CastResponse(task_time.monotonic() + _CAST_RESPONSE_TIMEOUT_S, near=near_correction)
             settling = step_outcome.direct
+            last_flick_delta = move_delta if step_outcome.direct else None
             runtime.sleep(_CAST_DIRECT_SETTLE_S if settling else _CAST_AIM_STEP_SETTLE_S)
 
         if loop_exit is None:
@@ -5558,6 +5613,7 @@ def aim_and_cast_reticle(
                 verify_fish_before_release=verify_fish_before_release,
                 quality_policy=quality_policy,
                 track_coastal_target=track_coastal_target,
+                fast_red_release=trace_approach,
             )
     finally:
         set_left_hold(adapter, False, allow_background=False)
