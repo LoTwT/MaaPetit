@@ -2883,7 +2883,13 @@ def _format_inland_seg_label(active_line_model: str, seg: InlandSegmenterAI | No
     return f"AI 语义分割 v7 多光照 480×288({seg.backend})"
 
 
-def _inland_stop_code(counters: _SessionCounters, stopped: bool) -> str:
+def _inland_stop_code(
+    counters: _SessionCounters,
+    stopped: bool,
+    *,
+    run_succeeded: bool = True,
+    unhandled_exc: BaseException | None = None,
+) -> str:
     if stopped:
         return "stopped"
     if counters.eat_metrics.blocked:
@@ -2892,6 +2898,10 @@ def _inland_stop_code(counters: _SessionCounters, stopped: bool) -> str:
         return counters.telemetry_stop_reason
     if counters.eat_metrics.failure or counters.stop_reason == "联机生机值已耗尽":
         return "stamina_exhausted"
+    if unhandled_exc is not None:
+        return f"exception:{type(unhandled_exc).__name__}"
+    if not run_succeeded:
+        return "failed_unlabeled"
     return "user_goal" if counters.stop_reason else "completed"
 
 
@@ -2907,10 +2917,14 @@ def _emit_inland_telemetry(
     enable_sprint: bool,
     line_model: str,
     seg_backend: str,
+    run_succeeded: bool = False,
+    unhandled_exc: BaseException | None = None,
 ) -> None:
     from maapetit.agent.telemetry import record_task_metrics
 
-    t_stop_reason = _inland_stop_code(counters, runtime.stopped)
+    t_stop_reason = _inland_stop_code(
+        counters, runtime.stopped, run_succeeded=run_succeeded, unhandled_exc=unhandled_exc,
+    )
     extra: dict[str, object] = {}
     if budget is not None:
         seg_stats = budget.stats("seg")
@@ -2932,6 +2946,23 @@ def _emit_inland_telemetry(
             extra["bite_s"] = bite_s
         if eat_s > 0.0:
             extra["eat_s"] = eat_s
+        # Nest fine-grained phase breakdown inside one key so top-level width always stays <= 32.
+        phase_detail: dict[str, object] = {}
+        for b_key, d_key, digits in (
+            ("cast", "cast_s", 1),
+            ("bite_wait", "bite_wait_s", 1),
+            ("reel", "reel_s", 1),
+            ("settle", "settle_s", 1),
+            ("seg_in_aim", "seg_in_aim_s", 2),
+        ):
+            val = round(budget.get(b_key), digits)
+            if val > 0.0:
+                phase_detail[d_key] = val
+        aim_ticks = int(budget.count("aim_tick"))
+        if aim_ticks > 0:
+            phase_detail["aim_ticks"] = aim_ticks
+        if phase_detail:
+            extra["phase_detail"] = phase_detail
     if counters.hud_recheck_false_stops > 0:
         extra["hud_recheck_false_stops"] = counters.hud_recheck_false_stops
     record_task_metrics(
@@ -3200,6 +3231,8 @@ def run_inland_lake_fishing(
     popup_state = _PatrolPopupState()
     retried_line_loss = False
     budget: TimeBudget | None = None
+    run_succeeded = False
+    unhandled_exc: BaseException | None = None
 
     try:
         budget = start_budget()
@@ -3286,6 +3319,8 @@ def run_inland_lake_fishing(
         while not runtime.stopped:
             if max_grid_steps > 0 and patrol.grid_steps >= max_grid_steps:
                 counters.stop_reason = "达到最大步数上限"
+                counters.telemetry_stop_reason = "max_steps_reached"
+                run_succeeded = True
                 runtime.log(f"已达到最大步数保护上限（{max_grid_steps} 步），鱼塘自动钓鱼完成。")
                 return InlandLakeFishingResult(
                     True, counters.catches, counters.casts, counters.eats, patrol.grid_steps, "max_steps_reached"
@@ -3561,6 +3596,7 @@ def run_inland_lake_fishing(
             )
         if not counters.telemetry_stop_reason:
             counters.telemetry_stop_reason = _inland_stop_code(counters, runtime.stopped)
+        run_succeeded = True
         return InlandLakeFishingResult(
             True,
             counters.catches,
@@ -3581,6 +3617,9 @@ def run_inland_lake_fishing(
         return InlandLakeFishingResult(
             False, counters.catches, counters.casts, counters.eats, patrol.grid_steps, "navigation_error"
         )
+    except BaseException as exc:
+        unhandled_exc = exc
+        raise
     finally:
         if budget is not None:
             stop_budget()
@@ -3617,6 +3656,8 @@ def run_inland_lake_fishing(
             enable_sprint=enable_sprint,
             line_model=active_line_model,
             seg_backend=seg_backend,
+            run_succeeded=run_succeeded,
+            unhandled_exc=unhandled_exc,
         )
         if runtime.stopped:
             runtime.log(_summary("已停止"), after_stop=True)

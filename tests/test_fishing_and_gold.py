@@ -3941,6 +3941,64 @@ class TestCoastalInlandEdgeNudge(unittest.TestCase):
         self.assertTrue(m_walk)
         self.assertGreater(dy_w, 60.0)
 
+    def test_coastal_network_recovery_rod_equip_failure_reports_stop_reason(self) -> None:
+        action = cf_mod.CoastalFishingAction()
+        frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+        recorded: list[dict[str, object]] = []
+
+        class _FakeAdapter:
+            bindings = {"forward": "W", "left": "A", "right": "D", "backward": "S"}
+
+            def check(self) -> None:
+                pass
+
+            def foreground(self) -> bool:
+                return True
+
+            def _down(self, _b: object) -> None:
+                pass
+
+            def _up(self, _b: object) -> None:
+                pass
+
+            def release(self) -> None:
+                pass
+
+        rt = SimpleNamespace(
+            stopped=False,
+            controller=object(),
+            display_profile=cf_mod.DisplayProfile.WINDOWED,
+            capture_vertical_scale=1.0,
+            capture=lambda: frame,
+            sleep=lambda _s: None,
+            ocr=lambda *_a, **_kw: (),
+            find_text=lambda *_a, **_kw: None,
+            log=lambda *_a, **_kw: None,
+            _foreground_input=lambda: _FakeAdapter(),
+        )
+        from maapetit.agent import telemetry as telemetry_mod
+
+        equip_results = iter([True, False])
+        with (
+            patch.object(cf_mod, "Runtime", return_value=rt),
+            patch.object(cf_mod, "ensure_fishing_rod_equipped", side_effect=lambda *_a, **_kw: next(equip_results)),
+            patch.object(cf_mod, "pitch_to_top_down"),
+            patch.object(
+                cf_mod,
+                "check_network_guard",
+                return_value=cf_mod.NetworkRecovered(frame=frame, retries_in_window=1),
+            ),
+            patch.object(telemetry_mod, "record_task_metrics", side_effect=lambda **kw: recorded.append(dict(kw))),
+            patch.object(cf_mod, "FishingSessionTracker", return_value=SimpleNamespace(
+                finish=lambda **_kw: None, flush=lambda **_kw: None,
+                try_detect_account=lambda *_a, **_kw: "default",
+            )),
+        ):
+            ok = action.run(object(), SimpleNamespace(node_name="CoastalFishing", custom_action_param="{}"))
+        self.assertFalse(ok)
+        self.assertEqual(len(recorded), 1)
+        self.assertEqual(recorded[0]["stop_reason"], "rod_equip_failed")
+
 
 if __name__ == "__main__":
     unittest.main()
