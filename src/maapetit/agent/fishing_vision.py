@@ -800,12 +800,12 @@ def recognize_catch_info(
         info = extract_catch_info(t_texts, observed_rarity=frame_rarity)
         note_radiant(info, frame, toast=True)
         best_name = _pick_better_catch_name(best_name, info.name)
-        if _is_known_fish_name(best_name) and (screenshot_dir is None or is_radiant):
+        if _is_known_fish_name(best_name):
             return CatchOcrResult(name=best_name, is_radiant=is_radiant)
 
     # Secondary check on wider stacked-toast ROI (top buffered frame only) in case a 2nd item
     # shifted the fish toast upward.
-    if toast_frames:
+    if toast_frames and not _is_known_fish_name(best_name):
         s_hits = runtime.ocr(roi=CATCH_TOAST_STACK_ROI, frame=toast_frames[0])
         s_texts = filter_catch_ocr_hits(
             s_hits,
@@ -816,7 +816,7 @@ def recognize_catch_info(
         info = extract_catch_info(s_texts)
         note_radiant(info, toast_frames[0], toast=True)
         best_name = _pick_better_catch_name(best_name, info.name)
-        if _is_known_fish_name(best_name) and (screenshot_dir is None or is_radiant):
+        if _is_known_fish_name(best_name):
             return CatchOcrResult(name=best_name, is_radiant=is_radiant)
 
     if live_fallback and best_name is None:

@@ -483,6 +483,28 @@ class CatchOcrFilteringTests(unittest.TestCase):
         self.assertTrue(info.is_radiant)
         save.assert_not_called()
 
+    def test_ordinary_catch_stops_after_first_known_toast_even_when_radiant_screenshot_enabled(self) -> None:
+        frame1 = np.zeros((720, 1280, 3), dtype=np.uint8)
+        frame2 = np.zeros((720, 1280, 3), dtype=np.uint8)
+        ocr_rois: list[object] = []
+
+        class _CountingRuntime:
+            def capture(self) -> np.ndarray:
+                raise AssertionError("live capture should not run")
+
+            def ocr(self, *, roi: object, frame: np.ndarray) -> list[object]:
+                ocr_rois.append(roi)
+                return [_FakeHit("青鱼 x1", (68, 400, 80, 22), 0.99)]
+
+        info = fv_mod.recognize_catch_info(
+            _CountingRuntime(),
+            toast_frames=(frame1, frame2),
+            screenshot_dir=Path("unused"),
+            live_fallback=True,
+        )
+        self.assertEqual(info, fv_mod.CatchOcrResult(name="青鱼", is_radiant=False))
+        self.assertEqual(ocr_rois, [fv_mod.CATCH_TOAST_ROI])
+
     def test_custom_screenshot_directory_resolves_absolute_and_relative_paths(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, patch.object(fv_mod, "app_root", return_value=Path(tmp)):
             custom = Path(tmp) / "自选截图库"
