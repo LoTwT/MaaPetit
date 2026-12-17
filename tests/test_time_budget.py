@@ -6,6 +6,7 @@ import unittest
 from maapetit.agent.time_budget import (
     TimeBudget,
     budget_scope,
+    count_event,
     start_budget,
     stop_budget,
     timed,
@@ -148,6 +149,14 @@ class TestTimeBudget(unittest.TestCase):
         self.assertLessEqual(len(budget._samples["capture"]), 256)
         self.assertGreater(stats["p50_ms"], 0.0)
         self.assertGreaterEqual(stats["p95_ms"], stats["p50_ms"])
+
+    def test_count_event_increments_active_budget_and_ignores_inactive(self):
+        count_event("aim_tick")  # no-op when inactive
+        with budget_scope(enabled=True, clock=self.clock) as budget:
+            assert budget is not None
+            count_event("aim_tick")
+            count_event("aim_tick", 3)
+            self.assertEqual(budget.count("aim_tick"), 4)
 
 
 if __name__ == "__main__":

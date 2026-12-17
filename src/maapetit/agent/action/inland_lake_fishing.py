@@ -2780,12 +2780,21 @@ def _emit_inland_telemetry(
     enable_sprint: bool,
     line_model: str,
     seg_backend: str,
+    run_succeeded: bool = False,
+    unhandled_exc: BaseException | None = None,
 ) -> None:
     from maapetit.agent.telemetry import record_task_metrics
 
-    t_stop_reason = counters.telemetry_stop_reason or (
-        "stopped" if runtime.stopped else ("user_goal" if counters.stop_reason else "completed")
-    )
+    if counters.telemetry_stop_reason:
+        t_stop_reason = counters.telemetry_stop_reason
+    elif runtime.stopped:
+        t_stop_reason = "stopped"
+    elif unhandled_exc is not None:
+        t_stop_reason = f"exception:{type(unhandled_exc).__name__}"
+    elif run_succeeded:
+        t_stop_reason = "user_goal" if counters.stop_reason else "completed"
+    else:
+        t_stop_reason = "failed_unlabeled"
     extra: dict[str, object] = {}
     if budget is not None:
         seg_stats = budget.stats("seg")
@@ -2795,18 +2804,36 @@ def _emit_inland_telemetry(
         patrol_s = round(budget.get("patrol"), 1)
         approach_s = round(budget.get("approach"), 1)
         aim_s = round(budget.get("aim"), 1)
+        cast_s = round(budget.get("cast"), 1)
+        bite_wait_s = round(budget.get("bite_wait"), 1)
+        reel_s = round(budget.get("reel"), 1)
+        settle_s = round(budget.get("settle"), 1)
         bite_s = round(budget.get("bite_wait") + budget.get("settle"), 1)
         eat_s = round(budget.get("eat"), 1)
+        seg_in_aim_s = round(budget.get("seg_in_aim"), 2)
+        aim_ticks = int(budget.count("aim_tick"))
         if patrol_s > 0.0:
             extra["patrol_s"] = patrol_s
         if approach_s > 0.0:
             extra["approach_s"] = approach_s
         if aim_s > 0.0:
             extra["aim_s"] = aim_s
+        if cast_s > 0.0:
+            extra["cast_s"] = cast_s
+        if bite_wait_s > 0.0:
+            extra["bite_wait_s"] = bite_wait_s
+        if reel_s > 0.0:
+            extra["reel_s"] = reel_s
+        if settle_s > 0.0:
+            extra["settle_s"] = settle_s
         if bite_s > 0.0:
             extra["bite_s"] = bite_s
         if eat_s > 0.0:
             extra["eat_s"] = eat_s
+        if seg_in_aim_s > 0.0:
+            extra["seg_in_aim_s"] = seg_in_aim_s
+        if aim_ticks > 0:
+            extra["aim_ticks"] = aim_ticks
     if counters.hud_recheck_false_stops > 0:
         extra["hud_recheck_false_stops"] = counters.hud_recheck_false_stops
     record_task_metrics(
@@ -3073,6 +3100,8 @@ def run_inland_lake_fishing(
 
     popup_state = _PatrolPopupState()
     budget: TimeBudget | None = None
+    run_succeeded = False
+    unhandled_exc: BaseException | None = None
 
     try:
         budget = start_budget()
@@ -3175,6 +3204,8 @@ def run_inland_lake_fishing(
         while not runtime.stopped:
             if max_grid_steps > 0 and patrol.grid_steps >= max_grid_steps:
                 counters.stop_reason = "达到最大步数上限"
+                counters.telemetry_stop_reason = "max_steps_reached"
+                run_succeeded = True
                 runtime.log(f"已达到最大步数保护上限（{max_grid_steps} 步），鱼塘自动钓鱼完成。")
                 return InlandLakeFishingResult(
                     True, counters.catches, counters.casts, counters.eats, patrol.grid_steps, "max_steps_reached"
@@ -3431,6 +3462,7 @@ def run_inland_lake_fishing(
             )
         if not counters.telemetry_stop_reason:
             counters.telemetry_stop_reason = "user_goal" if counters.stop_reason else "completed"
+        run_succeeded = True
         return InlandLakeFishingResult(
             True,
             counters.catches,
@@ -3451,6 +3483,9 @@ def run_inland_lake_fishing(
         return InlandLakeFishingResult(
             False, counters.catches, counters.casts, counters.eats, patrol.grid_steps, "navigation_error"
         )
+    except BaseException as exc:
+        unhandled_exc = exc
+        raise
     finally:
         if budget is not None:
             stop_budget()
@@ -3487,6 +3522,8 @@ def run_inland_lake_fishing(
             enable_sprint=enable_sprint,
             line_model=active_line_model,
             seg_backend=seg_backend,
+            run_succeeded=run_succeeded,
+            unhandled_exc=unhandled_exc,
         )
         if runtime.stopped:
             runtime.log(_summary("已停止"), after_stop=True)

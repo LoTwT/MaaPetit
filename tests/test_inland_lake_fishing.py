@@ -4024,6 +4024,89 @@ class InlandPatrolOscillationRegressionTests(unittest.TestCase):
         self.assertGreaterEqual(len(detect_kwargs), 1)
         self.assertTrue(all(kw.get("use_inland_seg") is False for kw in detect_kwargs))
 
+    def test_emit_inland_telemetry_splits_phase_timings_and_guards_failed_stop_reason(self) -> None:
+        from maapetit.agent import telemetry as telemetry_mod
+        from maapetit.agent.time_budget import TimeBudget
+
+        budget = TimeBudget(clock=lambda: 0.0)
+        budget.add("seg", 0.03)
+        budget.add("patrol", 4.2)
+        budget.add("approach", 1.5)
+        budget.add("aim", 2.4)
+        budget.add("cast", 0.5)
+        budget.add("bite_wait", 5.0)
+        budget.add("reel", 8.5)
+        budget.add("settle", 1.2)
+        budget.add("eat", 0.4)
+        budget.add("seg_in_aim", 0.06)
+        budget._counts["aim_tick"] = 12
+
+        rt = SimpleNamespace(stopped=False)
+        patrol = ilf._ContinuousLinePatrol()
+        recorded: list[dict[str, object]] = []
+
+        def _capture_metrics(**kw: object) -> None:
+            recorded.append(dict(kw))
+
+        with patch.object(telemetry_mod, "record_task_metrics", side_effect=_capture_metrics):
+            # 1. Normal completion reports all split phases within the 32-key telemetry limit.
+            ilf._emit_inland_telemetry(
+                ilf._SessionCounters(hud_recheck_false_stops=1),
+                runtime=rt,  # type: ignore[arg-type]
+                patrol=patrol,
+                budget=budget,
+                target_quality="all",
+                cast_strategy_key="flick_cast",
+                route_end_mode="turnaround",
+                enable_sprint=True,
+                line_model="v7",
+                seg_backend="onnxruntime",
+                run_succeeded=True,
+            )
+            # 2. Failed run without explicit stop_reason never falls back to "completed".
+            ilf._emit_inland_telemetry(
+                ilf._SessionCounters(),
+                runtime=rt,  # type: ignore[arg-type]
+                patrol=patrol,
+                budget=budget,
+                target_quality="all",
+                cast_strategy_key="flick_cast",
+                route_end_mode="turnaround",
+                enable_sprint=True,
+                line_model="v7",
+                seg_backend="onnxruntime",
+                run_succeeded=False,
+            )
+            # 3. Unhandled exception records exception:<Type>.
+            ilf._emit_inland_telemetry(
+                ilf._SessionCounters(),
+                runtime=rt,  # type: ignore[arg-type]
+                patrol=patrol,
+                budget=budget,
+                target_quality="all",
+                cast_strategy_key="flick_cast",
+                route_end_mode="turnaround",
+                enable_sprint=True,
+                line_model="v7",
+                seg_backend="onnxruntime",
+                run_succeeded=False,
+                unhandled_exc=RuntimeError("boom"),
+            )
+
+        self.assertEqual(len(recorded), 3)
+        ok_payload = recorded[0]
+        self.assertLessEqual(len(ok_payload), 32)
+        self.assertEqual(ok_payload["stop_reason"], "completed")
+        self.assertEqual(ok_payload["cast_s"], 0.5)
+        self.assertEqual(ok_payload["bite_wait_s"], 5.0)
+        self.assertEqual(ok_payload["reel_s"], 8.5)
+        self.assertEqual(ok_payload["settle_s"], 1.2)
+        self.assertEqual(ok_payload["bite_s"], 6.2)
+        self.assertEqual(ok_payload["aim_ticks"], 12)
+        self.assertEqual(ok_payload["seg_in_aim_s"], 0.06)
+        self.assertEqual(recorded[1]["stop_reason"], "failed_unlabeled")
+        self.assertEqual(recorded[2]["stop_reason"], "exception:RuntimeError")
+
 
 if __name__ == "__main__":
     unittest.main()
