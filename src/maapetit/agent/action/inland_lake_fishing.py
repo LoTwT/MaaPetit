@@ -2685,10 +2685,16 @@ def _run_confirmed_school_session(
                 if approach_res.target is not None
                 else float(initial_target.cy) + approach_res.cum_dy
             )
-            skip_zones.append((skip_x, skip_y, task_time.monotonic() + 8.5))
+            pending_skip_exp = task_time.monotonic() + 60.0
+            skip_zones.append((skip_x, skip_y, pending_skip_exp))
             with timed("approach"):
                 _return_to_white_line(runtime, adapter, approach_res, plan_line_fn=plan_frame, skip_zones=skip_zones)
-            return ("continue", task_time.monotonic() + 1.2)
+            now_after_return = task_time.monotonic()
+            skip_zones[:] = [
+                (zx, zy, now_after_return + 8.0 if zexp == pending_skip_exp else zexp)
+                for zx, zy, zexp in skip_zones
+            ]
+            return ("continue", now_after_return + 1.2)
         cur_target, cur_frame = approach_res.target, approach_res.frame
 
     chained = 0
