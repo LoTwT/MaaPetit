@@ -4585,7 +4585,7 @@ def _execute_cancel_pull(
             if scaled_cancel_pull and attempt == 3:
                 diag_anchor_x = float(evidence.last_ret.cx) if evidence.last_ret is not None else ref_x
                 step_dx, step_dy = near_side * pull_dx_mag, pull_dy
-                diag_sent_dx = step_dx
+                diag_sent_dx = 0
             elif scaled_cancel_pull and attempt == 4:
                 opp_side = -near_side
                 if evidence.last_ret is not None:
@@ -4608,7 +4608,9 @@ def _execute_cancel_pull(
             for idx, (cdx, cdy) in enumerate(chunks):
                 if idx and scaled_cancel_pull:
                     runtime.sleep(_CAST_CHUNK_GAP_S)
-                move_fn(runtime.controller, cdx, cdy, humanize=False)
+                sent = move_fn(runtime.controller, cdx, cdy, humanize=False)
+                if scaled_cancel_pull and attempt == 3 and sent is not False:
+                    diag_sent_dx += cdx
             runtime.sleep(0.07)
             chk = runtime.capture()
             evidence.last_frame = chk
