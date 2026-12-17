@@ -3378,11 +3378,19 @@ class CoastalFishingAction(CustomAction):
         def _timed_stop_pending() -> bool:
             return stop_ctrl.timed_stop() is not None
 
+        def _require_rod_equipped(reason: str) -> bool:
+            nonlocal stop_reason
+            if patrol_only or ensure_fishing_rod_equipped(runtime, adapter, fishing_vision):
+                return True
+            if not runtime.stopped and not stop_reason:
+                stop_reason = reason
+            return False
+
         def _prepare_patrol_start(*, after_pier: bool) -> Frame | None:
             nonlocal network_error_reason, stop_reason
             stop_pending = stop_ctrl.is_duration_reached if after_pier else _timed_stop_pending
             # Auto-equip fishing rod via Tab tool wheel if holding another tool at startup.
-            if not patrol_only and not ensure_fishing_rod_equipped(runtime, adapter, fishing_vision):
+            if not _require_rod_equipped("未能装备鱼竿"):
                 return None
             if runtime.stopped:
                 return None
@@ -3419,7 +3427,7 @@ class CoastalFishingAction(CustomAction):
                 case NetworkRecovered() | NetworkOk() if runtime.stopped:
                     return None
                 case NetworkRecovered():
-                    if not patrol_only and not ensure_fishing_rod_equipped(runtime, adapter, fishing_vision):
+                    if not _require_rod_equipped("断网恢复后未能装备鱼竿"):
                         return None
                     pitch_to_top_down(runtime, adapter, _COASTAL_MODE_CONFIG, steps=6, dy_step=200)
                     init_frame = runtime.capture()
@@ -3572,6 +3580,7 @@ class CoastalFishingAction(CustomAction):
                 ("turn", "拐弯"),
                 ("pier", "码头绕行"),
                 ("verify", "鱼影复核"),
+                ("aim", "瞄准"),
                 ("cast", "抛竿"),
                 ("bite_wait", "等待咬钩"),
                 ("reel", "拉扯鱼"),
@@ -3636,6 +3645,8 @@ class CoastalFishingAction(CustomAction):
                 f"{gold_note_end}{turn_note_end}{eat_note_end}{fp_note_end}{harvest_note}。"
             )
 
+        run_succeeded = False
+        unhandled_exc: BaseException | None = None
         try:
             # 本局统计始终开启：终点只写日志，不落前端；TimeBudget 用固定样本计算 p50/p95。
             budget = start_budget()
@@ -3647,13 +3658,19 @@ class CoastalFishingAction(CustomAction):
                 sampler.submit(init_frame, "ocean_not_found", meta={"frame_kind": "startup"}, priority=True)
                 detected_side = _recover_from_pier()
                 if detected_side is None:
-                    return (
+                    ok_early = (
                         not runtime.stopped and not pier_recovery_failed and not network_error_reason
                         and not no_catch_stopped and stop_ctrl.is_duration_reached()
                     )
+                    if ok_early:
+                        run_succeeded = True
+                    elif not runtime.stopped and not pier_recovery_failed and not network_error_reason and not no_catch_stopped and not stop_reason:
+                        stop_reason = "附近未检测到海岸"
+                    return ok_early
                 matched_startup_frame = runtime.capture()
             if detected_side is None:
                 sampler.submit(init_frame, "ocean_not_found", meta={"frame_kind": "startup"}, priority=True)
+                stop_reason = "附近未检测到海岸"
                 runtime.log(
                     "附近未检测到海岸，若当前位于城内或淡水钓点请先前往海边后再启动海岸巡逻"
                     "（已铺白线的鱼塘请改用「鱼塘自动钓鱼」，星空街市请使用「星空街市绕桥自动钓鱼」）。"
@@ -3732,7 +3749,7 @@ class CoastalFishingAction(CustomAction):
                             return False
                         case NetworkRecovered():
                             _stop_walking()
-                            if not patrol_only and not ensure_fishing_rod_equipped(runtime, adapter, fishing_vision):
+                            if not _require_rod_equipped("断网恢复后未能装备鱼竿"):
                                 return False
                             pitch_to_top_down(runtime, adapter, _COASTAL_MODE_CONFIG, steps=6, dy_step=200)
                             retract_attempts = 0
@@ -3917,7 +3934,7 @@ class CoastalFishingAction(CustomAction):
                                         case NetworkRecovered() | NetworkOk() if runtime.stopped:
                                             return False
                                         case NetworkRecovered():
-                                            if not patrol_only and not ensure_fishing_rod_equipped(runtime, adapter, fishing_vision):
+                                            if not _require_rod_equipped("断网恢复后未能装备鱼竿"):
                                                 return False
                                             pitch_to_top_down(runtime, adapter, _COASTAL_MODE_CONFIG, steps=6, dy_step=200)
                                             hidden_hud_miss_streak = 0
@@ -4257,7 +4274,7 @@ class CoastalFishingAction(CustomAction):
                                         last_catch_at = None
                                     if cast_strategy.direct_first_move:
                                         adaptive_tracker.begin_flick(runtime, "coastal")
-                                    with timed("cast"):
+                                    with timed("aim"):
                                         aim_res = aim_and_cast_reticle(
                                             runtime,
                                             adapter,
@@ -4408,7 +4425,7 @@ class CoastalFishingAction(CustomAction):
                                     stop_reason = network_error_reason
                                     break
                                 if isinstance(loop_outcome, CastNetworkRecovered):
-                                    if not patrol_only and not ensure_fishing_rod_equipped(runtime, adapter, fishing_vision):
+                                    if not _require_rod_equipped("断网恢复后未能装备鱼竿"):
                                         return False
                                     pitch_to_top_down(runtime, adapter, _COASTAL_MODE_CONFIG, steps=6, dy_step=200)
                                     retract_attempts = 0
@@ -5662,6 +5679,10 @@ class CoastalFishingAction(CustomAction):
                     continue
 
                 runtime.sleep(0.08)
+            run_succeeded = True
+        except BaseException as exc:
+            unhandled_exc = exc
+            raise
         finally:
             # 诊断明细只写 detail 日志文件，不进入前端日志面板；异常中断也落盘。
             if budget is not None and budget.total() >= 1.0 and not patrol_only:
@@ -5715,8 +5736,32 @@ class CoastalFishingAction(CustomAction):
                     t_stop_reason = "ocean_not_found"
                 elif stop_reason:
                     t_stop_reason = "user_goal"
-                else:
+                elif unhandled_exc is not None:
+                    t_stop_reason = f"exception:{type(unhandled_exc).__name__}"
+                elif run_succeeded and not interrupted:
                     t_stop_reason = "completed"
+                else:
+                    t_stop_reason = "failed_unlabeled"
+
+                coastal_extra: dict[str, object] = {}
+                if budget is not None:
+                    phase_detail: dict[str, object] = {}
+                    for b_key, m_key in (
+                        ("aim", "aim_s"),
+                        ("cast", "cast_s"),
+                        ("bite_wait", "bite_wait_s"),
+                        ("reel", "reel_s"),
+                        ("settle", "settle_s"),
+                        ("eat", "eat_s"),
+                    ):
+                        val = round(budget.get(b_key), 1)
+                        if val > 0.0:
+                            phase_detail[m_key] = val
+                    aim_ticks = int(budget.count("aim_tick"))
+                    if aim_ticks > 0:
+                        phase_detail["aim_ticks"] = aim_ticks
+                    if phase_detail:
+                        coastal_extra["phase_detail"] = phase_detail
 
                 record_task_metrics(
                     mode="coastal",
@@ -5738,6 +5783,7 @@ class CoastalFishingAction(CustomAction):
                     misses=misses,
                     stop_reason=t_stop_reason,
                     **eat_metrics.summary(),
+                    **coastal_extra,
                 )
             adapter.release()
             if runtime.stopped and stats_tracker is not None and casts > 0:
