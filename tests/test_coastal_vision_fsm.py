@@ -1030,6 +1030,47 @@ class ReticleServoAndAimFsmTests(unittest.TestCase):
         self.assertTrue(all(abs(dx) <= 460 and abs(dy) <= 260 for dx, dy in blind_down_moves))
         self.assertGreater(sum(dx for dx, _ in blind_down_moves), 700)
 
+        # Partial chunk send failure on attempt 4: blind attempt 5 compensates ONLY the succeeded chunks.
+        part_moves: list[tuple[int, int, bool]] = []
+        part_attempts = [0]
+        neg_chunks_seen = [0]
+
+        def _part_move(_c, dx: int, dy: int, **_kw) -> bool:
+            if dx < 0:
+                neg_chunks_seen[0] += 1
+                ok = neg_chunks_seen[0] <= 2  # only first 2 of 4 chunks (-420 total) succeed!
+                part_moves.append((dx, dy, ok))
+                return ok
+            part_moves.append((dx, dy, True))
+            return True
+
+        def _detect_part_5th(_f, _h):
+            part_attempts[0] += 1
+            if part_attempts[0] >= 5:
+                return cv_mod.CastReticle("red", 660, 560, 0.9, 0.8, 0, 100)
+            return None
+
+        ev_part = cv_mod._AimEvidence(last_frame=frame, last_ret=cv_mod.CastReticle("miss", 520, 260, 0.9, 0.4, 8, 50))
+        plan_part = cv_mod._execute_cancel_pull(
+            cv_mod._ExitNeedCancelPull(reason="no_reticle", abort_triggered=False, target=None),
+            runtime=rt,  # type: ignore[arg-type]
+            servo=servo,
+            evidence=ev_part,
+            detect_reticle=_detect_part_5th,
+            move_fn=_part_move,
+            ocean_side=None,
+            cancel_direction="down",
+            verify_fish_before_release=True,
+            quality_policy="all",
+            track_coastal_target=True,
+            fast_red_release=False,
+            scaled_cancel_pull=True,
+        )
+        self.assertEqual(plan_part, cv_mod._ReleaseCancelled(reason="no_reticle", on_red=True, target=None))
+        # Attempt 4 succeeded with -420 counts (2 of 4 chunks of -210); attempt 5 sends +420 + 840 = +1260 (net +840).
+        succeeded_dx = sum(dx for dx, _dy, ok in part_moves if ok)
+        self.assertEqual(succeeded_dx, 840)
+
         # 3. ocean_side="left" with scaled_cancel_pull=True scales drag_dx/drag_dy beyond 480/260
         #    and splits into bounded chunks; blind (r_hint=None) also scales with gain.
         side_moves: list[tuple[int, int]] = []
