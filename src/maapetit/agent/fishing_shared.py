@@ -344,7 +344,7 @@ def confirm_cast_entered(
     *,
     initial_frame: Frame | None = None,
     timeout_s: float = 2.2,
-    poll_s: float = 0.12,
+    poll_s: float = 0.06,
 ) -> CastConfirmOutcome:
     """Confirm that a cast entered the fishing state (bottom-right Tab disappears)."""
     check_frame = initial_frame if initial_frame is not None else runtime.capture()
