@@ -964,15 +964,18 @@ class ReticleServoAndAimFsmTests(unittest.TestCase):
         self.assertEqual(plan_fast, cv_mod._ReleaseCancelled(reason="out_of_range", on_red=True, target=None))
         self.assertEqual(moves, [])
 
-        # 2. cancel_direction="down" with scaled_cancel_pull=True scales down pull by gain_y (130 * 7.2 = 936)
-        #    and falls back to diagonal pulls on attempts 3-4 when straight-down misses dry land.
+        # 2. cancel_direction="down" with scaled_cancel_pull=True scales down pull by gain_y (130 * 7.2 = 936),
+        #    pulls near bank on attempt 4, and crosses past the initial X to explore the opposite bank on attempt 5
+        #    (both when reticle is visible and when blind).
         down_moves: list[tuple[int, int]] = []
         down_attempts = [0]
 
-        def _detect_on_4th(_f, _h):
+        def _detect_on_5th(_f, _h):
             down_attempts[0] += 1
-            if down_attempts[0] >= 4:
-                return cv_mod.CastReticle("red", 500, 560, 0.9, 0.8, 0, 100)
+            if down_attempts[0] == 4:
+                return cv_mod.CastReticle("miss", 380, 480, 0.9, 0.4, 8, 50)
+            if down_attempts[0] >= 5:
+                return cv_mod.CastReticle("red", 660, 560, 0.9, 0.8, 0, 100)
             return cv_mod.CastReticle("miss", 520, 420, 0.9, 0.4, 8, 50)
 
         ev_down = cv_mod._AimEvidence(last_frame=frame, last_ret=cv_mod.CastReticle("miss", 520, 260, 0.9, 0.4, 8, 50))
@@ -981,7 +984,7 @@ class ReticleServoAndAimFsmTests(unittest.TestCase):
             runtime=rt,  # type: ignore[arg-type]
             servo=servo,
             evidence=ev_down,
-            detect_reticle=_detect_on_4th,
+            detect_reticle=_detect_on_5th,
             move_fn=lambda _c, dx, dy, **_kw: down_moves.append((dx, dy)),
             ocean_side=None,
             cancel_direction="down",
@@ -993,9 +996,39 @@ class ReticleServoAndAimFsmTests(unittest.TestCase):
         )
         self.assertEqual(plan_down, cv_mod._ReleaseCancelled(reason="timeout", on_red=True, target=None))
         self.assertTrue(all(abs(dx) <= 460 and abs(dy) <= 260 for dx, dy in down_moves))
-        # Attempt 4 (diagonal toward left bank since ref_x=520 < 640) must include negative dx.
-        self.assertLess(sum(dx for dx, _ in down_moves), -700)
-        self.assertGreaterEqual(sum(dy for _, dy in down_moves), 936 * 4)
+        # Attempt 4 sent -840 (520 -> 380); attempt 5 must send +1680 (380 -> 660) so net dx > +700 past start X!
+        self.assertGreater(sum(dx for dx, _ in down_moves), 700)
+        self.assertEqual(sum(dy for _, dy in down_moves), 936 * 5)
+
+        # Blind down-cancel (detect_reticle returns None until attempt 5): attempt 5 still crosses past start X!
+        blind_down_moves: list[tuple[int, int]] = []
+        blind_down_attempts = [0]
+
+        def _detect_blind_5th(_f, _h):
+            blind_down_attempts[0] += 1
+            if blind_down_attempts[0] >= 5:
+                return cv_mod.CastReticle("red", 660, 560, 0.9, 0.8, 0, 100)
+            return None
+
+        ev_down_blind = cv_mod._AimEvidence(last_frame=frame, last_ret=cv_mod.CastReticle("miss", 520, 260, 0.9, 0.4, 8, 50))
+        plan_down_blind = cv_mod._execute_cancel_pull(
+            cv_mod._ExitNeedCancelPull(reason="no_reticle", abort_triggered=False, target=None),
+            runtime=rt,  # type: ignore[arg-type]
+            servo=servo,
+            evidence=ev_down_blind,
+            detect_reticle=_detect_blind_5th,
+            move_fn=lambda _c, dx, dy, **_kw: blind_down_moves.append((dx, dy)),
+            ocean_side=None,
+            cancel_direction="down",
+            verify_fish_before_release=True,
+            quality_policy="all",
+            track_coastal_target=True,
+            fast_red_release=False,
+            scaled_cancel_pull=True,
+        )
+        self.assertEqual(plan_down_blind, cv_mod._ReleaseCancelled(reason="no_reticle", on_red=True, target=None))
+        self.assertTrue(all(abs(dx) <= 460 and abs(dy) <= 260 for dx, dy in blind_down_moves))
+        self.assertGreater(sum(dx for dx, _ in blind_down_moves), 700)
 
         # 3. ocean_side="left" with scaled_cancel_pull=True scales drag_dx/drag_dy beyond 480/260
         #    and splits into bounded chunks; blind (r_hint=None) also scales with gain.
