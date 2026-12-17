@@ -3373,13 +3373,19 @@ class CoastalFishingAction(CustomAction):
         def _timed_stop_pending() -> bool:
             return stop_ctrl.timed_stop() is not None
 
+        def _require_rod_equipped(reason: str) -> bool:
+            nonlocal stop_reason
+            if patrol_only or ensure_fishing_rod_equipped(runtime, adapter, fishing_vision):
+                return True
+            if not runtime.stopped and not stop_reason:
+                stop_reason = reason
+            return False
+
         def _prepare_patrol_start(*, after_pier: bool) -> Frame | None:
             nonlocal network_error_reason, stop_reason
             stop_pending = stop_ctrl.is_duration_reached if after_pier else _timed_stop_pending
             # Auto-equip fishing rod via Tab tool wheel if holding another tool at startup.
-            if not patrol_only and not ensure_fishing_rod_equipped(runtime, adapter, fishing_vision):
-                if not runtime.stopped and not stop_reason:
-                    stop_reason = "未能装备鱼竿"
+            if not _require_rod_equipped("未能装备鱼竿"):
                 return None
             if runtime.stopped:
                 return None
@@ -3416,7 +3422,7 @@ class CoastalFishingAction(CustomAction):
                 case NetworkRecovered() | NetworkOk() if runtime.stopped:
                     return None
                 case NetworkRecovered():
-                    if not patrol_only and not ensure_fishing_rod_equipped(runtime, adapter, fishing_vision):
+                    if not _require_rod_equipped("断网恢复后未能装备鱼竿"):
                         return None
                     pitch_to_top_down(runtime, adapter, _COASTAL_MODE_CONFIG, steps=6, dy_step=200)
                     init_frame = runtime.capture()
@@ -3747,9 +3753,7 @@ class CoastalFishingAction(CustomAction):
                             return False
                         case NetworkRecovered():
                             _stop_walking()
-                            if not patrol_only and not ensure_fishing_rod_equipped(runtime, adapter, fishing_vision):
-                                if not runtime.stopped and not stop_reason:
-                                    stop_reason = "断网恢复后未能装备鱼竿"
+                            if not _require_rod_equipped("断网恢复后未能装备鱼竿"):
                                 return False
                             pitch_to_top_down(runtime, adapter, _COASTAL_MODE_CONFIG, steps=6, dy_step=200)
                             retract_attempts = 0
@@ -3934,7 +3938,7 @@ class CoastalFishingAction(CustomAction):
                                         case NetworkRecovered() | NetworkOk() if runtime.stopped:
                                             return False
                                         case NetworkRecovered():
-                                            if not patrol_only and not ensure_fishing_rod_equipped(runtime, adapter, fishing_vision):
+                                            if not _require_rod_equipped("断网恢复后未能装备鱼竿"):
                                                 return False
                                             pitch_to_top_down(runtime, adapter, _COASTAL_MODE_CONFIG, steps=6, dy_step=200)
                                             hidden_hud_miss_streak = 0
@@ -4451,7 +4455,7 @@ class CoastalFishingAction(CustomAction):
                                     stop_reason = network_error_reason
                                     break
                                 if isinstance(loop_outcome, CastNetworkRecovered):
-                                    if not patrol_only and not ensure_fishing_rod_equipped(runtime, adapter, fishing_vision):
+                                    if not _require_rod_equipped("断网恢复后未能装备鱼竿"):
                                         return False
                                     pitch_to_top_down(runtime, adapter, _COASTAL_MODE_CONFIG, steps=6, dy_step=200)
                                     retract_attempts = 0

@@ -800,7 +800,7 @@ def recognize_catch_info(
         info = extract_catch_info(t_texts, observed_rarity=frame_rarity)
         note_radiant(info, frame, toast=True)
         best_name = _pick_better_catch_name(best_name, info.name)
-        if _is_known_fish_name(best_name):
+        if _is_known_fish_name(best_name) and (screenshot_dir is None or is_radiant):
             return CatchOcrResult(name=best_name, is_radiant=is_radiant)
 
     # Secondary check on wider stacked-toast ROI (top buffered frame only) in case a 2nd item

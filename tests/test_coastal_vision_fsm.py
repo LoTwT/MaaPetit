@@ -706,7 +706,14 @@ class ReticleServoAndAimFsmTests(unittest.TestCase):
             return True
 
         ret = cv_mod.CastReticle("hit", 640, 340, 0.95, 0.96, 0, 190)
-        rt = SimpleNamespace(stopped=False, controller=object(), capture=lambda: frame, log=lambda *a, **kw: None)
+        sleeps: list[float] = []
+        rt = SimpleNamespace(
+            stopped=False,
+            controller=object(),
+            capture=lambda: frame,
+            sleep=lambda s: sleeps.append(s),
+            log=lambda *a, **kw: None,
+        )
         res = cv_mod._confirm_verified_hit(
             ret=ret,
             phase=cv_mod._ApproachTarget(target=cv_mod._TrackedFish.from_live(fish, 0.0)),
@@ -726,6 +733,7 @@ class ReticleServoAndAimFsmTests(unittest.TestCase):
         self.assertIsInstance(res, cv_mod._RecheckContinue)
         self.assertGreaterEqual(len(moves), 2)
         self.assertEqual(sum(dy for _, dy in moves), 560)
+        self.assertEqual(sleeps, [cv_mod._CAST_CHUNK_GAP_S] * (len(moves) - 1))
 
         # Failed send_single must not record stale motion into servo history.
         servo.send_single(object(), ret, 0, 500, move_fn=lambda *_a, **_kw: False)
@@ -791,6 +799,26 @@ class ReticleServoAndAimFsmTests(unittest.TestCase):
             self.assertAlmostEqual(ret_pref.cx, 640, delta=6)
             self.assertAlmostEqual(ret_pref.cy, 420, delta=6)
             bobber_match.assert_not_called()
+
+        # 3. Odd crop origin must round identically to full-frame scan for AI classifier coordinates.
+        ai_coords: list[tuple[int, int]] = []
+
+        class _RecordingAI:
+            def classify(self, _bgr: np.ndarray, cx: int, cy: int, **_kw: object) -> object:
+                ai_coords.append((cx, cy))
+                return SimpleNamespace(label="red", confidence=0.95)
+
+        odd_frame = np.full((720, 1280, 3), (60, 120, 60), dtype=np.uint8)
+        cv_mod.cv2.ellipse(odd_frame, (641, 421), (34, 24), 0, 0, 360, (15, 15, 245), 2)
+        cv_mod.cv2.circle(odd_frame, (641, 421), 4, (15, 15, 245), -1)
+        with patch.object(cv_mod, "get_reticle_classifier", return_value=_RecordingAI()):
+            ret_full = vision.detect_cast_reticle(odd_frame, prefer_red=True)
+            ret_odd_crop = vision.detect_cast_reticle(odd_frame, hint_xy=(641, 421), prefer_red=True)
+        self.assertIsNotNone(ret_full)
+        self.assertIsNotNone(ret_odd_crop)
+        assert ret_full is not None and ret_odd_crop is not None
+        self.assertEqual((ret_odd_crop.cx, ret_odd_crop.cy), (ret_full.cx, ret_full.cy))
+        self.assertEqual(ai_coords[0], ai_coords[1])
 
     def test_awaiting_target_steering_step_cancels_when_target_is_lost(self) -> None:
         servo = cv_mod._ReticleServo(cv_mod.CoastalAdaptiveTracker(), vertical_scale=1.0)

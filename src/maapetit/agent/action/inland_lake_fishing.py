@@ -2941,11 +2941,13 @@ def run_inland_lake_fishing(
             return inland_seg.segment(img, refine_white_line_cv=False)
 
     patrol_ref: list[_ContinuousLinePatrol] = []
+    _SEG_UNSET = object()
 
-    def _plan_frame(img: Frame, seg_res: InlandSegResult | None = None) -> LineContour2DPlan:
+    def _plan_frame(img: Frame, seg_res: InlandSegResult | None | object = _SEG_UNSET) -> LineContour2DPlan:
         if not use_default_plan:
             return plan_line_fn(img)
-        sr = _segment_frame(img) if seg_res is None else seg_res
+        sr = _segment_frame(img) if seg_res is _SEG_UNSET else seg_res
+        assert sr is None or isinstance(sr, InlandSegResult)
         wl_m = sr.white_line_mask if (sr is not None and sr.white_line_px >= 600) else None
         pref = patrol_ref[0].preferred_side_sign if patrol_ref else 0
         return plan_white_line_contour_2d(
@@ -3287,7 +3289,7 @@ def run_inland_lake_fishing(
                     _detect_fish_with_water(
                         frame,
                         water_mask=water_mask,
-                        allow_seg=(seg_res is None),
+                        allow_seg=False,
                     ),
                     target_quality=target_quality,
                     skip_zones=skip_zones,

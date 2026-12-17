@@ -114,6 +114,46 @@ class FlickCalibrationTests(unittest.TestCase):
         self.assertLess(tracker.reticle_gain[1], 8.0)
         self.assertEqual(FlickCalibration(('pond', 1920, 1200)).load(), tracker.reticle_gain)
 
+    def test_overshoot_recovery_does_not_seed_unobserved_axis_into_history(self):
+        # Single-axis calibrated cache: X=8.0 calibrated, Y unobserved (None -> runtime default 3.2).
+        FlickCalibration(('pond', 1920, 1200)).save((8.0, 3.2), (True, False))
+        tracker = cv.CoastalAdaptiveTracker()
+        tracker.begin_flick(self.rt, 'pond')
+        self.assertEqual(tracker.direct_confidence(200, 0), 1)
+        self.assertEqual(tracker.direct_confidence(0, 200), 0)
+
+        tracker.record_flick_result(overshot=True)
+        tracker.record_flick_result(overshot=True)
+        self.assertFalse(tracker.allow_flick())
+        # First real Y observation on the recovery cast must not be dampened by a fake 3.2 seed.
+        tracker.record_reticle_gain(8.0, 20.0, observed=(False, True))
+        tracker.finish_flick(self.rt, self.hit)
+        self.assertEqual(tracker.reticle_gain, (8.0, 20.0))
+        self.assertEqual(FlickCalibration(('pond', 1920, 1200)).load(), (8.0, 20.0))
+
+    def test_independent_aim_session_overshoot_keeps_reject_behavior(self):
+        saved_calls: list[tuple[tuple[float, float], tuple[bool, bool]]] = []
+
+        class _StubIndependentCache:
+            key = ('pond', 1920, 1200)
+
+            def save(self, values: tuple[float, float], observed: tuple[bool, bool]) -> bool:
+                saved_calls.append((values, observed))
+                return True
+
+        tracker = cv.CoastalAdaptiveTracker()
+        tracker.record_reticle_gain(8.0, 8.0)
+        tracker.record_reticle_gain(8.0, 8.0)
+        tracker.start_aim_session(_StubIndependentCache())
+        tracker.record_flick_result(overshot=True)
+        tracker.record_flick_result(overshot=True)
+        self.assertFalse(tracker.allow_flick())
+        self.assertEqual(tracker.direct_confidence(200, 200), 0)
+        tracker.record_reticle_gain(6.0, 6.0)
+        tracker.finish_flick(self.rt, self.hit)
+        self.assertEqual(saved_calls, [])
+        self.assertEqual(tracker.reticle_gain, (8.0, 8.0))
+
     def test_outlier_bounded_and_median_keeps_stable_gain(self):
         tracker = cv.CoastalAdaptiveTracker()
         for x in (5.4, 5.4, 5.4, 9.9):

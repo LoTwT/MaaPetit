@@ -4024,6 +4024,41 @@ class InlandPatrolOscillationRegressionTests(unittest.TestCase):
         self.assertGreaterEqual(len(detect_kwargs), 1)
         self.assertTrue(all(kw.get("use_inland_seg") is False for kw in detect_kwargs))
 
+        # When segment() fails and returns None on a patrol tick, neither fish scan nor _plan_frame re-segments.
+        none_seg_calls: list[bool] = []
+
+        class _NoneOnPatrolSeg:
+            backend = "onnxruntime"
+
+            def segment(self, _img: np.ndarray, *, refine_white_line_cv: bool = True) -> InlandSegResult | None:
+                none_seg_calls.append(refine_white_line_cv)
+                if len(none_seg_calls) == 1:
+                    return InlandSegResult(wl, empty_water, int(np.count_nonzero(wl)), 0)
+                return None
+
+        rt2 = _MinimalRuntime()
+        detect_kwargs.clear()
+        with (
+            patch.object(ilf, "get_fish_detector", return_value=object()),
+            patch.object(ilf, "detect_inland_fish_shadows", side_effect=_fake_detect),
+            patch.object(ilf, "ensure_fishing_rod_equipped", return_value=True),
+            patch.object(ilf, "_clear_startup_blocking_popup", return_value=False),
+            patch.object(ilf, "ensure_walk_mode"),
+            patch.object(ilf, "pitch_to_top_down"),
+            patch.object(ilf, "_guard_patrol_frame", return_value=("ok", frame)),
+            patch.object(ilf, "_emit_inland_telemetry"),
+        ):
+            ilf.run_inland_lake_fishing(
+                rt2,  # type: ignore[arg-type]
+                _PopupAdapterStub(),  # type: ignore[arg-type]
+                {"enable_sprint": False},
+                inland_segmenter=_NoneOnPatrolSeg(),  # type: ignore[arg-type]
+            )
+        # 1 call for startup _plan_frame + 1 call for the patrol tick that returned None (never 2 or 3 on that tick).
+        self.assertEqual(len(none_seg_calls), 2)
+        self.assertGreaterEqual(len(detect_kwargs), 1)
+        self.assertTrue(all(kw.get("use_inland_seg") is False for kw in detect_kwargs))
+
     def test_emit_inland_telemetry_splits_phase_timings_and_guards_failed_stop_reason(self) -> None:
         from maapetit.agent import telemetry as telemetry_mod
         from maapetit.agent.time_budget import TimeBudget

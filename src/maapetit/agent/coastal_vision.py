@@ -432,6 +432,7 @@ class CoastalAdaptiveTracker:
         self._flick_cache: AimGainCache | None = None
         self._flick_trial: FlickTrial | None = None
         self._aim_log_label = "甩狙"
+        self._independent_aim_session = False
         self._gain_history = GainHistory()
         # Retain at most two recent correction candidates per axis across casts.
         self._correction_gain: dict[int, list[float]] = {}
@@ -445,6 +446,7 @@ class CoastalAdaptiveTracker:
         viewport = getattr(runtime, "frame_viewport", None)
         key = (mode, *viewport.content_size) if viewport is not None else None
         self._aim_log_label = "甩狙"
+        self._independent_aim_session = False
         flick_cache = FlickCalibration(key) if key is not None else None
         if key != (self._flick_cache.key if self._flick_cache is not None else None):
             self._flick_cache = flick_cache
@@ -517,6 +519,7 @@ class CoastalAdaptiveTracker:
         if self._flick_trial is not None:
             self._correction_gain = self._flick_trial.previous_candidates
         self._aim_log_label = "独立标定"
+        self._independent_aim_session = True
         old_key = self._flick_cache.key if self._flick_cache is not None else None
         self._flick_cache = cache
         if cache is None or cache.key != old_key:
@@ -593,13 +596,22 @@ class CoastalAdaptiveTracker:
             return True
         self._flick_overshoots = 0
         self._correction_gain.clear()
+        if self._independent_aim_session:
+            if self._flick_trial is not None:
+                self._flick_trial.previous_candidates.clear()
+                self._flick_trial.rejected = "过冲回退"
+            self._reticle_samples = (0, 0)
+            return False
         if self._flick_trial is not None:
             self._flick_trial.previous_candidates.clear()
             self._flick_trial.recovery = True
         sx, sy = self._reticle_samples
         self._reticle_samples = (min(1, sx), min(1, sy))
         if self._reticle_gain is not None:
-            self._gain_history = GainHistory((self._reticle_gain.x, self._reticle_gain.y))
+            self._gain_history = GainHistory((
+                self._reticle_gain.x if sx else None,
+                self._reticle_gain.y if sy else None,
+            ))
         return False
 
     @property
@@ -3469,8 +3481,8 @@ class CoastalVision:
                         ]
                     )
                 )
-                cx_full = cx_i + offset_x
-                cy_full = cy_i + offset_y
+                cx_full = int(round(rcx + offset_x))
+                cy_full = int(round(rcy + offset_y))
                 if ret_ai is not None:
                     if ring_hits >= 11 and mid_hits <= 9 and center_px >= 6 * vertical_scale:
                         cls = ret_ai.classify(bgr, cx_full, cy_full, vertical_scale=vertical_scale)
@@ -4866,7 +4878,15 @@ def _confirm_verified_hit(
                 dx = round(edge_x * step * servo.gain_x)
                 dy = round(edge_y * step * servo.gain_y)
                 next_phase = _ApproachTarget(target=_TrackedFish.from_live(nearby, monotonic_fn()))
-                servo.send_split(runtime.controller, recheck_ret, dx, dy, move_fn=move_fn)
+                need_chunk_gap = abs(dx) > 460 or abs(dy) > 260
+                servo.send_split(
+                    runtime.controller,
+                    recheck_ret,
+                    dx,
+                    dy,
+                    move_fn=move_fn,
+                    between_chunks=(lambda: runtime.sleep(_CAST_CHUNK_GAP_S)) if need_chunk_gap else None,
+                )
                 runtime.log(
                     f"抛竿前收心：鱼影偏离落点中心 {edge_dist:.0f}px，微调一次后重新确认。",
                     detail=True,
