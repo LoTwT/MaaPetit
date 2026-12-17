@@ -4243,6 +4243,100 @@ class InlandPatrolOscillationRegressionTests(unittest.TestCase):
         self.assertEqual(len(skip_zones), 1)
         self.assertEqual((skip_zones[0][0], skip_zones[0][1]), (360, 320))
 
+    def test_emit_inland_telemetry_splits_phase_timings_within_width_and_guards_failed_stop_reason(self) -> None:
+        from maapetit.agent import telemetry as telemetry_mod
+        from maapetit.agent.stamina.models import EatFailure
+        from maapetit.agent.time_budget import TimeBudget
+
+        budget = TimeBudget(clock=lambda: 0.0)
+        budget.add("seg", 0.03)
+        budget.add("patrol", 4.2)
+        budget.add("approach", 1.5)
+        budget.add("aim", 2.4)
+        budget.add("cast", 0.5)
+        budget.add("bite_wait", 5.0)
+        budget.add("reel", 8.5)
+        budget.add("settle", 1.2)
+        budget.add("eat", 0.4)
+        budget.add("seg_in_aim", 0.06)
+        budget._counts["aim_tick"] = 12
+
+        rt = SimpleNamespace(stopped=False)
+        patrol = ilf._ContinuousLinePatrol()
+        recorded: list[dict[str, object]] = []
+
+        def _capture_metrics(**kw: object) -> None:
+            recorded.append(dict(kw))
+
+        worst_case_counters = ilf._SessionCounters(hud_recheck_false_stops=1)
+        worst_case_counters.eat_metrics.counts["ok"] = 2
+        worst_case_counters.eat_metrics.record_stop(EatFailure.EMPTY)
+
+        with patch.object(telemetry_mod, "record_task_metrics", side_effect=_capture_metrics):
+            # 1. Even with full eat_metrics + hud_recheck_false_stops, stays <= 32 top-level keys and survives sanitization.
+            ilf._emit_inland_telemetry(
+                worst_case_counters,
+                runtime=rt,  # type: ignore[arg-type]
+                patrol=patrol,
+                budget=budget,
+                target_quality="all",
+                cast_strategy_key="flick_cast",
+                route_end_mode="turnaround",
+                enable_sprint=True,
+                line_model="v7",
+                seg_backend="onnxruntime",
+                run_succeeded=True,
+            )
+            # 2. Failed run without explicit stop_reason never falls back to "completed".
+            ilf._emit_inland_telemetry(
+                ilf._SessionCounters(),
+                runtime=rt,  # type: ignore[arg-type]
+                patrol=patrol,
+                budget=budget,
+                target_quality="all",
+                cast_strategy_key="flick_cast",
+                route_end_mode="turnaround",
+                enable_sprint=True,
+                line_model="v7",
+                seg_backend="onnxruntime",
+                run_succeeded=False,
+            )
+            # 3. Unhandled exception records exception:<Type>.
+            ilf._emit_inland_telemetry(
+                ilf._SessionCounters(),
+                runtime=rt,  # type: ignore[arg-type]
+                patrol=patrol,
+                budget=budget,
+                target_quality="all",
+                cast_strategy_key="flick_cast",
+                route_end_mode="turnaround",
+                enable_sprint=True,
+                line_model="v7",
+                seg_backend="onnxruntime",
+                run_succeeded=False,
+                unhandled_exc=RuntimeError("boom"),
+            )
+
+        self.assertEqual(len(recorded), 3)
+        ok_payload = recorded[0]
+        self.assertLessEqual(len(ok_payload), 32)
+        self.assertEqual(ok_payload["bite_s"], 6.2)
+        sanitized = telemetry_mod._sanitize_value({"action": "inland", "metrics": ok_payload})
+        assert isinstance(sanitized, dict) and isinstance(sanitized["metrics"], dict)
+        self.assertEqual(
+            sanitized["metrics"]["phase_detail"],
+            {
+                "cast_s": 0.5,
+                "bite_wait_s": 5.0,
+                "reel_s": 8.5,
+                "settle_s": 1.2,
+                "seg_in_aim_s": 0.06,
+                "aim_ticks": 12,
+            },
+        )
+        self.assertEqual(recorded[1]["stop_reason"], "failed_unlabeled")
+        self.assertEqual(recorded[2]["stop_reason"], "exception:RuntimeError")
+
 
 if __name__ == "__main__":
     unittest.main()

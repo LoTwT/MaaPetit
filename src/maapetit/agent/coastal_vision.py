@@ -37,7 +37,7 @@ from maapetit.agent.flick_calibration import (
 from maapetit.agent.coastal_ai import get_coastal_segmenter, get_fish_detector, get_reticle_classifier
 from maapetit.agent import debug_hud
 from maapetit.agent.daily.runtime import RESOURCE
-from maapetit.agent.time_budget import timed_fn
+from maapetit.agent.time_budget import count_event, timed_fn
 
 if TYPE_CHECKING:
     from maapetit.agent.protocols import (
@@ -5090,6 +5090,7 @@ def aim_and_cast_reticle(
         loop_exit: _LoopExit | None = None
 
         while task_time.monotonic() < aim_deadline and not runtime.stopped:
+            count_event("aim_tick")
             adapter.check()
             frame = runtime.capture()
             now_t = task_time.monotonic()

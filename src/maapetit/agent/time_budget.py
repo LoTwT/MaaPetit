@@ -141,6 +141,14 @@ def budget_scope(enabled: bool = True, clock: _Clock | None = None) -> Generator
         stop_budget()
 
 
+def count_event(name: str, delta: int = 1) -> None:
+    """Increment an event counter on the active budget, if any."""
+    budget = _BUDGET.get()
+    if budget is None or delta <= 0:
+        return
+    budget._counts[name] = budget._counts.get(name, 0) + int(delta)
+
+
 @contextmanager
 def timed(name: str) -> Generator[None]:
     """Attribute the enclosed block's wall time to ``name`` when a budget is active."""
