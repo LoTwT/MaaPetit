@@ -800,8 +800,14 @@ class ReticleServoAndAimFsmTests(unittest.TestCase):
             self.assertAlmostEqual(ret_pref.cy, 420, delta=6)
             bobber_match.assert_not_called()
 
-        # 3. Odd crop origin must round identically to full-frame scan for AI classifier coordinates.
+        # 3. Odd crop origin must enter local crop fast path and round identically to full-frame scan.
         ai_coords: list[tuple[int, int]] = []
+        cc_shapes: list[tuple[int, int]] = []
+        orig_cc = cv_mod.cv2.connectedComponentsWithStats
+
+        def _spy_cc(mask, *args, **kwargs):
+            cc_shapes.append((int(mask.shape[0]), int(mask.shape[1])))
+            return orig_cc(mask, *args, **kwargs)
 
         class _RecordingAI:
             def classify(self, _bgr: np.ndarray, cx: int, cy: int, **_kw: object) -> object:
@@ -811,14 +817,18 @@ class ReticleServoAndAimFsmTests(unittest.TestCase):
         odd_frame = np.full((720, 1280, 3), (60, 120, 60), dtype=np.uint8)
         cv_mod.cv2.ellipse(odd_frame, (641, 421), (34, 24), 0, 0, 360, (15, 15, 245), 2)
         cv_mod.cv2.circle(odd_frame, (641, 421), 4, (15, 15, 245), -1)
-        with patch.object(cv_mod, "get_reticle_classifier", return_value=_RecordingAI()):
+        with (
+            patch.object(cv_mod, "get_reticle_classifier", return_value=_RecordingAI()),
+            patch.object(cv_mod.cv2, "connectedComponentsWithStats", side_effect=_spy_cc),
+        ):
             ret_full = vision.detect_cast_reticle(odd_frame, prefer_red=True)
-            ret_odd_crop = vision.detect_cast_reticle(odd_frame, hint_xy=(641, 421), prefer_red=True)
+            ret_odd_crop = vision.detect_cast_reticle(odd_frame, hint_xy=(641, 421))
         self.assertIsNotNone(ret_full)
         self.assertIsNotNone(ret_odd_crop)
         assert ret_full is not None and ret_odd_crop is not None
         self.assertEqual((ret_odd_crop.cx, ret_odd_crop.cy), (ret_full.cx, ret_full.cy))
-        self.assertEqual(ai_coords[0], ai_coords[1])
+        self.assertEqual(ai_coords, [(ret_full.cx, ret_full.cy), (ret_full.cx, ret_full.cy)])
+        self.assertEqual(cc_shapes, [(720, 1280), (280, 360)])
 
     def test_awaiting_target_steering_step_cancels_when_target_is_lost(self) -> None:
         servo = cv_mod._ReticleServo(cv_mod.CoastalAdaptiveTracker(), vertical_scale=1.0)

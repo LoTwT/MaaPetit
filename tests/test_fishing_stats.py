@@ -525,7 +525,23 @@ class CatchOcrFilteringTests(unittest.TestCase):
         self.assertEqual(ocr_rois, [fv_mod.CATCH_TOAST_ROI, fv_mod.CATCH_TOAST_ROI])
         save_shot.assert_called_once()
 
-        # 3. With radiant screenshots disabled, first known fish frame returns immediately.
+        # 3. Frame 0 shifted out of main ROI, frame 1 matches name only, frame 0 stacked ROI has radiant -> still caught.
+        ocr_rois.clear()
+        with patch.object(fv_mod, "_save_radiant_screenshot") as save_shot:
+            info_stacked_radiant = fv_mod.recognize_catch_info(
+                _CountingRuntime(["", "青鱼 x1", "青鱼（焕彩）"]),
+                toast_frames=(frame1, frame2),
+                screenshot_dir=Path("unused"),
+                live_fallback=True,
+            )
+        self.assertEqual(info_stacked_radiant, fv_mod.CatchOcrResult(name="青鱼", is_radiant=True))
+        self.assertEqual(
+            ocr_rois,
+            [fv_mod.CATCH_TOAST_ROI, fv_mod.CATCH_TOAST_ROI, fv_mod.CATCH_TOAST_STACK_ROI],
+        )
+        save_shot.assert_called_once()
+
+        # 4. With radiant screenshots disabled, first known fish frame returns immediately.
         ocr_rois.clear()
         info_no_shot = fv_mod.recognize_catch_info(
             _CountingRuntime(["青鱼 x1", "青鱼 x1"]),
