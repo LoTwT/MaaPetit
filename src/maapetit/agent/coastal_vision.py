@@ -4576,14 +4576,27 @@ def _execute_cancel_pull(
             else (float(target.x) if target is not None else 640.0)
         )
         near_side = -1 if ref_x < 640.0 else 1
+        diag_anchor_x = ref_x
+        diag_sent_dx = 0
         attempts = 6 if scaled_cancel_pull else 5
         for attempt in range(attempts):
             if runtime.stopped:
                 return _ReleaseStopped(frame=evidence.last_frame)
             if scaled_cancel_pull and attempt == 3:
+                diag_anchor_x = float(evidence.last_ret.cx) if evidence.last_ret is not None else ref_x
                 step_dx, step_dy = near_side * pull_dx_mag, pull_dy
+                diag_sent_dx = step_dx
             elif scaled_cancel_pull and attempt == 4:
-                step_dx, step_dy = -near_side * pull_dx_mag, pull_dy
+                opp_side = -near_side
+                if evidence.last_ret is not None:
+                    target_opp_x = max(80.0, min(1200.0, diag_anchor_x + opp_side * 140.0))
+                    raw_dx = int(round((target_opp_x - evidence.last_ret.cx) * servo.gain_x))
+                    if raw_dx * opp_side < pull_dx_mag:
+                        raw_dx = opp_side * pull_dx_mag
+                    step_dx = max(-2200, min(2200, raw_dx))
+                else:
+                    step_dx = max(-2200, min(2200, -diag_sent_dx + opp_side * pull_dx_mag))
+                step_dy = pull_dy
             else:
                 step_dx, step_dy = 0, pull_dy
             chunks = _split_reticle_move(

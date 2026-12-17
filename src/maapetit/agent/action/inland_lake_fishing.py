@@ -425,6 +425,7 @@ class _ShoreApproachResult:
     hit_airwall: bool
     water_mask: Frame | None = None
     water_mask_ready: bool = False
+    last_line_dist_px: float | None = None
 
 
 def _measure_ground_shift_px(prev_frame: Frame, cur_frame: Frame) -> tuple[float, float]:
@@ -558,9 +559,9 @@ def _approach_shore_airwall(
     init_shore_dist = _measure_shore_distance_px((target.cx, target.cy), water_mask)
     if init_shore_dist is not None:
         if init_shore_dist <= SHORE_ALREADY_AT_EDGE_PX:
-            return _ShoreApproachResult(
-                target, frame, (), 0, 0.0, 0.0, True, water_mask=water_mask, water_mask_ready=True,
-            )
+            # Leave water_mask_ready=False because `water_mask` came from the pre-confirm patrol frame
+            # rather than `frame` (the fresher confirmation frame).
+            return _ShoreApproachResult(target, frame, (), 0, 0.0, 0.0, True)
     elif target.dist_to_player <= SHORE_APPROACH_CLOSE_FISH_PX:
         return _ShoreApproachResult(target, frame, (), 0, 0.0, 0.0, False)
 
@@ -572,10 +573,16 @@ def _approach_shore_airwall(
     moved_pulses = 0
     stall_streak = 0
     hit_airwall = False
+    last_line_dist_px: float | None = None
+    cached_seg_frame: Frame | None = None
+    cached_seg_res: InlandSegResult | None = None
 
     for pulse_idx in range(SHORE_APPROACH_MAX_PULSES):
         if runtime.stopped:
-            return _ShoreApproachResult(None, prev_frame, keys, moved_pulses, cum_dx, cum_dy, hit_airwall)
+            return _ShoreApproachResult(
+                None, prev_frame, keys, moved_pulses, cum_dx, cum_dy, hit_airwall,
+                last_line_dist_px=last_line_dist_px,
+            )
         dur = SHORE_APPROACH_FIRST_PULSE_S if pulse_idx == 0 else SHORE_APPROACH_PULSE_S
         _hold_keys_pulse(adapter, keys, dur)
         runtime.sleep(SHORE_APPROACH_SETTLE_S)
@@ -595,6 +602,8 @@ def _approach_shore_airwall(
             at_water_edge = False
             if not hard_wall_after_step and moved_pulses >= 1 and segment_frame is not None:
                 seg_now = segment_frame(cur_frame)
+                cached_seg_frame = cur_frame
+                cached_seg_res = seg_now
                 wm_now = seg_now.water_mask if (seg_now is not None and seg_now.water_px >= 2000) else None
                 cur_shore_dist = _measure_shore_distance_px((exp_x, exp_y), wm_now)
                 at_water_edge = cur_shore_dist is not None and cur_shore_dist <= 130.0
@@ -608,6 +617,10 @@ def _approach_shore_airwall(
         stall_streak = 0
         moved_pulses += 1
         plan = plan_line_fn(cur_frame)
+        if plan.found:
+            last_line_dist_px = float(plan.dist_to_line_px)
+        else:
+            last_line_dist_px = None
         if not plan.found or plan.dist_to_line_px > SHORE_APPROACH_MAX_LINE_DIST_PX:
             break
         if math.hypot(cum_dx, cum_dy) >= SHORE_APPROACH_MAX_DISPLACEMENT_PX:
@@ -631,7 +644,7 @@ def _approach_shore_airwall(
     post_water: Frame | None = None
     post_water_ready = False
     if segment_frame is not None and detect_fish_with_water is not None:
-        post_seg = segment_frame(prev_frame)
+        post_seg = cached_seg_res if (cached_seg_frame is prev_frame) else segment_frame(prev_frame)
         post_water = post_seg.water_mask if (post_seg is not None and post_seg.water_px >= 2000) else None
         post_water_ready = True
         raw_fishes = detect_fish_with_water(prev_frame, post_water)
@@ -657,6 +670,7 @@ def _approach_shore_airwall(
         hit_airwall,
         water_mask=post_water,
         water_mask_ready=post_water_ready,
+        last_line_dist_px=last_line_dist_px,
     )
 
 
@@ -679,19 +693,30 @@ def _return_to_white_line(
     frame = runtime.capture()
     if frame is None:
         return
-    # Skip the expensive pre-pulse segmentation when we clearly stepped off the white line.
-    if not (approach.moved_pulses >= 1 and approach_dist >= 65.0):
+    # Skip the pre-pulse segmentation only when the approach already measured a clear off-line distance.
+    prev_line_dist: float | None = approach.last_line_dist_px
+    skip_pre_plan = (
+        approach.moved_pulses >= 1
+        and prev_line_dist is not None
+        and prev_line_dist > SHORE_RETURN_DONE_LINE_DIST_PX + 25.0
+    )
+    if not skip_pre_plan:
         plan = plan_line_fn(frame)
         if plan.found and plan.dist_to_line_px <= SHORE_RETURN_DONE_LINE_DIST_PX:
             return
+        prev_line_dist = float(plan.dist_to_line_px) if plan.found else None
 
     back_keys = tuple(_OPPOSITE_MOVE_KEY[k] for k in approach.keys if k in _OPPOSITE_MOVE_KEY)
     if not back_keys:
         return
     max_pulses = min(SHORE_APPROACH_MAX_PULSES + 1, max(2, approach.moved_pulses + 2))
-    first_dur = max(
-        SHORE_RETURN_FIRST_PULSE_S,
-        min(0.54, SHORE_RETURN_FIRST_PULSE_S * (approach_dist / 130.0)),
+    first_dur = (
+        max(
+            SHORE_RETURN_FIRST_PULSE_S,
+            min(0.46, SHORE_RETURN_FIRST_PULSE_S * (prev_line_dist / 135.0)),
+        )
+        if prev_line_dist is not None
+        else SHORE_RETURN_FIRST_PULSE_S
     )
     prev_frame = frame
     cum_dx = 0.0
@@ -711,8 +736,14 @@ def _return_to_white_line(
         cum_dx += sdx
         cum_dy += sdy
         nxt_plan = plan_line_fn(nxt)
-        if nxt_plan.found and nxt_plan.dist_to_line_px <= SHORE_RETURN_DONE_LINE_DIST_PX:
-            break
+        if nxt_plan.found:
+            if nxt_plan.dist_to_line_px <= SHORE_RETURN_DONE_LINE_DIST_PX:
+                break
+            # Stop immediately if stepping along `back_keys` moved us farther from the white line
+            # (e.g., crossed over to the opposite side).
+            if prev_line_dist is not None and nxt_plan.dist_to_line_px > prev_line_dist + 25.0:
+                break
+            prev_line_dist = float(nxt_plan.dist_to_line_px)
         if math.hypot(sdx, sdy) < SHORE_AIRWALL_STALL_PX:
             stall_streak += 1
             if stall_streak >= SHORE_AIRWALL_CONFIRM_STREAK:
@@ -2642,10 +2673,21 @@ def _run_confirmed_school_session(
             post_seg = segment_frame(approach_res.frame)
             post_water = post_seg.water_mask if (post_seg is not None and post_seg.water_px >= 2000) else None
         if approach_res.target is None or is_fish_separated_by_land_barrier(approach_res.target, post_water):
+            # Record the skip zone in post-approach coordinates BEFORE returning so `_return_to_white_line`
+            # shifts it by the actual measured return displacement (even on partial/blocked returns).
+            skip_x = (
+                float(approach_res.target.cx)
+                if approach_res.target is not None
+                else float(initial_target.cx) + approach_res.cum_dx
+            )
+            skip_y = (
+                float(approach_res.target.cy)
+                if approach_res.target is not None
+                else float(initial_target.cy) + approach_res.cum_dy
+            )
+            skip_zones.append((skip_x, skip_y, task_time.monotonic() + 8.5))
             with timed("approach"):
                 _return_to_white_line(runtime, adapter, approach_res, plan_line_fn=plan_frame, skip_zones=skip_zones)
-            if not runtime.stopped:
-                skip_zones.append((initial_target.cx, initial_target.cy, task_time.monotonic() + 8.0))
             return ("continue", task_time.monotonic() + 1.2)
         cur_target, cur_frame = approach_res.target, approach_res.frame
 
@@ -3593,7 +3635,12 @@ def run_inland_lake_fishing(
             if runtime.stopped or counters.stop_reason in ("手动停止", "丢失白线")
             else (
                 "interrupted"
-                if counters.eat_metrics.blocked or counters.telemetry_stop_reason in ("overlay_blocked", "network_disconnected")
+                if (
+                    counters.eat_metrics.blocked
+                    or counters.telemetry_stop_reason in ("overlay_blocked", "network_disconnected")
+                    or unhandled_exc is not None
+                    or not run_succeeded
+                )
                 else "completed"
             )
         )
