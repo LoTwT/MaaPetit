@@ -1276,6 +1276,29 @@ class ReticleServoAndAimFsmTests(unittest.TestCase):
         self.assertIsInstance(res_seen, cv_mod._ExitHitLocked)
         self.assertEqual(sleeps3, [])
 
+        # 4. R2: Cumulative same-direction drift (640 -> 675 -> 710 = 70px > 40px) is rejected even though each step is 35px!
+        drift_ret1 = cv_mod.CastReticle("hit", 675, 340, 0.95, 0.97, 0, 195)
+        drift_ret2 = cv_mod.CastReticle("hit", 710, 340, 0.95, 0.97, 0, 195)
+        seq_drift = iter([drift_ret1, drift_ret2])
+        res_drift = cv_mod._confirm_verified_hit(
+            ret=hit_ret,
+            phase=cv_mod._ApproachTarget(target=cv_mod._TrackedFish.from_live(target, 0.0)),
+            now_t=0.0,
+            aim_deadline=4.5,
+            center_nudges_done=0,
+            quality_policy="all",
+            runtime=rt2,  # type: ignore[arg-type]
+            servo=servo,
+            evidence=cv_mod._AimEvidence(last_frame=frame),
+            detect_reticle=lambda _f, _h: next(seq_drift),
+            scan_fish=lambda _f, _ex, _snap: [],
+            abort_check=None,
+            move_fn=lambda *_a, **_kw: True,
+            monotonic_fn=lambda: 0.0,
+            confirm_unseen_hit=True,
+        )
+        self.assertIsInstance(res_drift, cv_mod._RecheckContinue)
+
     def test_flick_post_miss_half_pullback_recovers_and_small_offset_skips_center_nudge(self) -> None:
         frame = np.zeros((720, 1280, 3), dtype=np.uint8)
         initial = cv_mod.FishShadow(780, 325, 400, 82, (760, 310, 40, 30), 160, False, "ai_fish")

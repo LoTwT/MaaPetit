@@ -4810,8 +4810,8 @@ def _confirm_verified_hit(
         and monotonic_fn() + 0.12 < aim_deadline
     ):
         # When fish_det did not detect a shadow under the ring, confirm the solid lock
-        # persists 65ms later (fast local reticle crop only) so fleeing fish / glint
-        # false locks don't waste a full empty cast.
+        # persists 65ms later (fast local reticle hint first, full-frame fallback if missed)
+        # so fleeing fish / glint false locks don't waste a full empty cast.
         runtime.sleep(_CAST_AIM_STEP_SETTLE_S)
         if runtime.stopped:
             return _ExitUserStopped(frame=frame)
@@ -4830,10 +4830,18 @@ def _confirm_verified_hit(
                 )
         if runtime.stopped:
             return _ExitUserStopped(frame=frame2)
+        if monotonic_fn() >= aim_deadline:
+            return _ExitNeedCancelPull(
+                reason="timeout",
+                abort_triggered=False,
+                target=cur_target,
+            )
         if (
             recheck_ret2 is not None
             and recheck_ret2.state == "hit"
             and math.hypot(recheck_ret2.cx - recheck_ret.cx, recheck_ret2.cy - recheck_ret.cy)
+            <= _COASTAL_CAST_RECHECK_DRIFT
+            and math.hypot(recheck_ret2.cx - preview_xy[0], recheck_ret2.cy - preview_xy[1])
             <= _COASTAL_CAST_RECHECK_DRIFT
         ):
             frame = frame2

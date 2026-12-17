@@ -3477,6 +3477,7 @@ def run_inland_lake_fishing(
             )
 
             retry = counters.range_retry
+            switching_from_retry_target: FishShadow | None = None
             if retry is not None:
                 if retry.expired(patrol.walk_seconds, now_t):
                     runtime.log("沿白线未能靠近原鱼影，结束本次越界追踪。", detail=True)
@@ -3484,21 +3485,24 @@ def run_inland_lake_fishing(
                     counters.range_retry = None
                     castable = []
                 else:
+                    prev_retry_target = retry.target
                     closer = retry.observe(castable, patrol.walk_seconds)
                     if closer is not None:
                         castable = [closer]
                     else:
-                        # Do not walk past another ready fish just to chase an out-of-range target.
+                        # Do not walk past another ready fish (>110px from the pre-observe retry target)
+                        # just to chase an out-of-range target; defer clearing `range_retry` until the
+                        # new fish passes 2-frame confirmation so a single-frame false positive never drops tracking.
                         other_ready = [
                             f
                             for f in castable
                             if is_ready_to_cast_inland(f, water_mask=water_mask)
-                            and math.hypot(f.cx - retry.target.cx, f.cy - retry.target.cy) > SKIP_ZONE_RADIUS_PX
+                            and math.hypot(f.cx - prev_retry_target.cx, f.cy - prev_retry_target.cy)
+                            > SKIP_ZONE_RADIUS_PX
                         ]
                         if other_ready:
-                            runtime.log("越界追踪期间沿途发现其他可钓鱼影，改钓新目标。", detail=True)
-                            skip_zones.append((retry.target.cx, retry.target.cy, now_t + SKIP_ZONE_OUT_OF_RANGE_TTL_S))
-                            counters.range_retry = None
+                            retry.target = prev_retry_target
+                            switching_from_retry_target = prev_retry_target
                             castable = other_ready
                         else:
                             castable = []
@@ -3522,7 +3526,17 @@ def run_inland_lake_fishing(
                             False, counters.catches, counters.casts, counters.eats, patrol.grid_steps, "stopped"
                         )
                     if confirmed is not None:
-                        if counters.range_retry is not None:
+                        if switching_from_retry_target is not None:
+                            runtime.log("越界追踪期间沿途发现其他可钓鱼影，改钓新目标。", detail=True)
+                            skip_zones.append(
+                                (
+                                    switching_from_retry_target.cx,
+                                    switching_from_retry_target.cy,
+                                    task_time.monotonic() + SKIP_ZONE_OUT_OF_RANGE_TTL_S,
+                                )
+                            )
+                            counters.range_retry = None
+                        elif counters.range_retry is not None:
                             runtime.log("沿白线已靠近原鱼影，复核通过，补抛一次。", detail=True)
                         school_status, new_skip_until = _run_confirmed_school_session(
                             runtime,
