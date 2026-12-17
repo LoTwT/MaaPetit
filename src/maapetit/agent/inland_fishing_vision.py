@@ -152,6 +152,7 @@ def detect_inland_fish_shadows(
     exclude_xy: tuple[float, float] | None = None,
     mask_route_line: bool = True,
     water_mask: Frame | None = None,
+    exclusion_mask: Frame | None = None,
     use_inland_seg: bool = True,
     inland_segmenter: InlandSegmenterAI | None = None,
 ) -> list[FishShadow]:
@@ -164,15 +165,19 @@ def detect_inland_fish_shadows(
     if eff_water is None and use_inland_seg:
         seg = inland_segmenter if inland_segmenter is not None else get_inland_segmenter()
         if seg is not None:
-            seg_res = seg.segment(bgr)
+            seg_res = seg.segment(bgr, refine_white_line_cv=False)
             if seg_res is not None and seg_res.water_px >= 2500:
                 eff_water = seg_res.water_mask
 
-    hud_and_land = _build_inland_exclusion_mask(
-        bgr,
-        player_xy=player_xy,
-        mask_route_line=mask_route_line,
-        water_mask=eff_water,
+    hud_and_land = (
+        exclusion_mask
+        if exclusion_mask is not None and exclusion_mask.shape[:2] == bgr.shape[:2]
+        else _build_inland_exclusion_mask(
+            bgr,
+            player_xy=player_xy,
+            mask_route_line=mask_route_line,
+            water_mask=eff_water,
+        )
     )
     eff_max_y = int(bgr.shape[0]) if max_y is None else int(max_y)
     ai_hits = list(
