@@ -3941,13 +3941,13 @@ class _ReticleServo:
                 if not self.flick or abs(delta) < 20:
                     return None
                 if direct:
-                    if 0.5 * gain <= observed <= 2 * gain:
+                    if 0.5 * gain <= observed <= 3.0 * gain:
                         self._gain_candidate[axis] = (sent, observed)
                     return None
                 if candidate is not None:
                     first_sent, first_gain = candidate
                     same_direction = first_sent * sent > 0
-                    if same_direction == (first_gain > gain) and abs(first_gain - observed) <= first_gain * 0.10:
+                    if same_direction == (first_gain > gain) and abs(first_gain - observed) <= first_gain * 0.25:
                         self._tracker.clear_correction_gain(axis)
                         weight = 0.8 if first_gain > gain else 0.95
                         return gain + weight * (min(first_gain, observed) - gain)
@@ -3959,11 +3959,18 @@ class _ReticleServo:
                     confirmed = self._tracker.confirm_correction_gain(axis, normalized)
                     if confirmed is not None:
                         # High ratios near the cast boundary can be transient. Once
-                        # calibrated, don't let two clipped steps replace a good gain.
-                        weight = 0.25 if self._tracker.axis_calibrated(axis) else 0.8
-                        return gain + weight * (confirmed / scale - gain)
+                        # calibrated, keep moderate shifts conservative while letting
+                        # large confirmed drifts converge faster.
+                        target_gain = confirmed / scale
+                        if not self._tracker.axis_calibrated(axis):
+                            weight = 0.8
+                        elif target_gain > gain * 1.35 or target_gain < gain * 0.74:
+                            weight = 0.45
+                        else:
+                            weight = 0.25
+                        return gain + weight * (target_gain - gain)
                 return None
-            if self.flick and direct and abs(sent) < 120:
+            if self.flick and direct and abs(sent) < (200 if axis == 1 else 120):
                 return None
             if not direct:
                 self._tracker.clear_correction_gain(axis)
@@ -4113,17 +4120,17 @@ class _ReticleServo:
         # brake into fine micro-steps as the reticle nears the fish so it settles near
         # center instead of overshooting past the fish onto the seaward side.
         if dist > 150.0:
-            scale_boost = 0.92 if ret.state == "red" else 0.85
+            scale_boost = 0.92 if ret.state == "red" else (0.88 if (self.flick and self.calibrated) else 0.85)
             max_dx = 460 if ret.state == "red" else 320
             max_dy = 250 if ret.state == "red" else 210
             px_dx = 115.0 if ret.state == "red" else 80.0
-            px_dy = 62.5 if ret.state == "red" else 52.5
+            px_dy = 62.5 if ret.state == "red" else (72.0 if (self.flick and self.calibrated) else 52.5)
         elif dist > 75.0:
-            scale_boost = 0.68
+            scale_boost = 0.78 if (self.flick and self.calibrated) else 0.68
             max_dx = 260
             max_dy = 180
             px_dx = 65.0
-            px_dy = 45.0
+            px_dy = 58.0 if (self.flick and self.calibrated) else 45.0
         else:
             scale_boost = 0.85 if center else 0.55
             max_dx = 160
@@ -5304,7 +5311,16 @@ def aim_and_cast_reticle(
                     prior_gap = math.hypot(previous.cx - cur_target.x, previous.cy - cur_target.y)
                     if gap - prior_gap >= 24.0:
                         trial.rejected = "首段明显回弹"
-                observe = ret.state != "hit" and (previous is None or moving or duplicate)
+                # After the 2nd sample, if the reticle is still far (>50px) and only
+                # trailing slightly (<=18px), proceed immediately to closed-loop correction
+                # instead of paying a 3rd settle frame (~167ms) that almost never turns solid.
+                fast_exit_far = (
+                    settle_count >= 2
+                    and not duplicate
+                    and gap > _CAST_DIRECT_NEAR_PX
+                    and drift <= 18.0
+                )
+                observe = ret.state != "hit" and (previous is None or duplicate or (moving and not fast_exit_far))
                 status = "重复画面" if duplicate else "继续观察" if observe else "结束观察"
                 runtime.log(
                     f"首段复测：落点 {ret.state} ({ret.cx},{ret.cy})，距目标 {gap:.0f}px，"

@@ -849,6 +849,79 @@ class ReticleServoAndAimFsmTests(unittest.TestCase):
             cv_mod._ExitNeedCancelPull(reason="target_lost", abort_triggered=False, target=None),
         )
 
+    def test_flick_y_axis_learns_large_vertical_undershoot_and_ignores_tiny_y_pan(self) -> None:
+        tracker = cv_mod.CoastalAdaptiveTracker()
+        tracker.record_reticle_gain(3.4, 2.94)
+        servo = cv_mod._ReticleServo(tracker, 1.0, flick=True)
+
+        # Tiny direct Y input (|dy| < 200) dominated by LMB camera pan must not drag gain_y down.
+        r0 = cv_mod.CastReticle("miss", 370, 485, 0.9, 0.4, 8, 50)
+        servo.send_split(object(), r0, 300, -140, move_fn=lambda *_a, **_kw: True)
+        servo.calibrate(cv_mod.CastReticle("miss", 460, 440, 0.9, 0.4, 8, 50), direct=True)
+        self.assertAlmostEqual(servo.gain_y, 2.94, places=2)
+
+        # Large vertical undershoot (observed 6.67 vs 2.94 = 2.27x) followed by consistent correction (7.0)
+        # must break the Catch-22 deadlock and promote gain_y immediately.
+        r1 = cv_mod.CastReticle("miss", 365, 487, 0.9, 0.4, 8, 50)
+        servo.send_split(object(), r1, 0, -894, move_fn=lambda *_a, **_kw: True)
+        r2 = cv_mod.CastReticle("miss", 365, 353, 0.9, 0.4, 8, 50)
+        servo.calibrate(r2, direct=True)
+        servo.send_split(object(), r2, 0, -210, move_fn=lambda *_a, **_kw: True)
+        r3 = cv_mod.CastReticle("miss", 365, 323, 0.9, 0.4, 8, 50)
+        servo.calibrate(r3)
+        self.assertGreater(servo.gain_y, 5.5)
+
+    def test_flick_settle_exits_after_second_sample_when_far_and_nearly_stopped(self) -> None:
+        frame1 = np.full((720, 1280, 3), 20, dtype=np.uint8)
+        frame2 = np.full((720, 1280, 3), 40, dtype=np.uint8)
+        frame3 = np.full((720, 1280, 3), 60, dtype=np.uint8)
+        frames = iter([frame1, frame1, frame2, frame3, frame3])
+        initial = cv_mod.FishShadow(640, 180, 400, 82, (620, 165, 40, 30), 280, False, "ai_fish")
+        tracker = cv_mod.CoastalAdaptiveTracker()
+        tracker.record_reticle_gain(3.5, 3.5)
+        # Sample 1 at (640, 360), sample 2 at (640, 348) (drift=12px <= 18px, gap=168px > 50px):
+        # must exit settle on sample 2 and issue closed-loop move immediately (no 3rd settle frame!).
+        rings = iter([
+            cv_mod.CastReticle("miss", 640, 480, 0.9, 0.4, 8, 50),  # start
+            cv_mod.CastReticle("miss", 640, 360, 0.9, 0.4, 8, 50),  # settle #1
+            cv_mod.CastReticle("miss", 640, 348, 0.9, 0.4, 8, 50),  # settle #2 -> fast exit + move
+            cv_mod.CastReticle("hit", 640, 180, 0.95, 0.97, 0, 195),  # hit after 1st correction
+        ])
+        moves: list[tuple[int, int]] = []
+        sleeps: list[float] = []
+        logs: list[str] = []
+        rt = SimpleNamespace(
+            controller=object(),
+            stopped=False,
+            capture_vertical_scale=1.0,
+            capture=lambda: next(frames, frame3),
+            sleep=lambda s: sleeps.append(s),
+            log=lambda msg, **_kw: logs.append(msg),
+            find_text=lambda *_a, **_kw: None,
+        )
+        ad = SimpleNamespace(release=lambda: None, check=lambda: None)
+        cv_stub = SimpleNamespace(detect_cast_reticle=lambda *_a, **_kw: next(rings, None))
+        fv_stub = SimpleNamespace(tool_tab_ready=False, rod_action_ready=False)
+        with (
+            patch("maapetit.agent.fishing_vision.set_left_hold"),
+            patch("maapetit.agent.navigation.controller.relative_camera", side_effect=lambda _c, dx, dy, **_kw: moves.append((dx, dy)) or True),
+        ):
+            res = cv_mod.aim_and_cast_reticle(
+                rt, ad, cv_stub, fv_stub,  # type: ignore[arg-type]
+                mode="strict",
+                initial_target=initial,
+                ocean_side="left",
+                fish_detector=lambda _f: [initial],
+                tracker=tracker,
+                verify_fish_before_release=False,
+                predictive_lead=False,
+                direct_first_move=True,
+            )
+        self.assertEqual(res.status, "hit_cast")
+        settle_logs = [m for m in logs if m.startswith("首段复测：")]
+        self.assertEqual(len(settle_logs), 2)
+        self.assertTrue(settle_logs[1].endswith("结束观察。"))
+
 
 if __name__ == "__main__":
     unittest.main()
