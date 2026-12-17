@@ -311,8 +311,10 @@ class FishingSharedTests(unittest.TestCase):
     def test_confirm_cast_entered_statuses(self) -> None:
         vision = SimpleNamespace(tool_tab_ready=True, is_tool_visible=lambda f: f == "tab_on")
         with patch.object(fs.task_time, "monotonic", side_effect=_FakeClock(0.5).monotonic):
-            ok = fs.confirm_cast_entered(_FakeRuntime(["tab_on", "tab_off"]), vision)
+            rt_ok = _FakeRuntime(["tab_on", "tab_off"])
+            ok = fs.confirm_cast_entered(rt_ok, vision)
             self.assertEqual(ok, fs.CastConfirmed(frame="tab_off"))
+            self.assertEqual(rt_ok.sleeps, [0.06])
 
         stamina_kw = NO_STAMINA_KEYWORDS[0]
         with patch.object(fs.task_time, "monotonic", side_effect=_FakeClock(0.5).monotonic):
