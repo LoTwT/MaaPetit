@@ -36,7 +36,7 @@ class CoastalAdaptiveTrackerEncapsulationTests(unittest.TestCase):
             tracker.branch_bias["primary"] = 9.0  # type: ignore[index]
 
         tracker.record_reticle_gain(0.05, 99.0)
-        self.assertEqual(tracker.reticle_gain, (0.5, 10.0))
+        self.assertEqual(tracker.reticle_gain, (0.5, 40.0))
 
         tracker.observe_ai_ocean(has_ocean=True)
         self.assertEqual(tracker.last_ocean_mode, "ai_seg")
@@ -742,6 +742,25 @@ class ReticleServoAndAimFsmTests(unittest.TestCase):
         # Larger 440-count step (22px expected) moving only 1px is genuinely clamped.
         high_servo.send_single(object(), before, 440, 0, move_fn=lambda *_a, **_kw: True)
         self.assertTrue(high_servo.is_clamped(cv_mod.CastReticle("miss", 501, 340, 0.9, 0.4, 8, 50)))
+
+    def test_high_dpi_calibrated_servo_scales_step_and_direct_budget(self) -> None:
+        tracker = cv_mod.CoastalAdaptiveTracker()
+        tracker.record_reticle_gain(25.0, 25.0)
+        tracker.record_reticle_gain(25.0, 25.0)
+        self.assertEqual(tracker.reticle_gain, (25.0, 25.0))
+        servo = cv_mod._ReticleServo(tracker, 1.0, flick=True)
+        ret = cv_mod.CastReticle("miss", 500, 500, 0.9, 0.4, 8, 50)
+        # Non-direct fine approach at 60px should scale with gain (~825 counts) instead of stalling at 160 counts.
+        dx, dy = servo.approach_move(ret, 560, 500, 60.0)
+        self.assertEqual(dx, 825)
+        self.assertEqual(dy, 0)
+        # Direct vertical flick at 240px (6000 counts) should reach near-full distance instead of clipping at 2600.
+        _, d_dy = servo.approach_move(ret, 500, 260, 240.0, direct=True)
+        self.assertLessEqual(d_dy, -5800)
+        # Uncalibrated servo keeps conservative count caps.
+        uncal_servo = cv_mod._ReticleServo(cv_mod.CoastalAdaptiveTracker(), 1.0, flick=True)
+        u_dx, _ = uncal_servo.approach_move(ret, 800, 500, 300.0)
+        self.assertLessEqual(abs(u_dx), 360)
 
     def test_awaiting_target_steering_step_cancels_when_target_is_lost(self) -> None:
         servo = cv_mod._ReticleServo(cv_mod.CoastalAdaptiveTracker(), vertical_scale=1.0)

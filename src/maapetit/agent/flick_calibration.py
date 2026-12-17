@@ -16,6 +16,8 @@ GainPair = tuple[float | None, float | None]
 
 # V1 could save gains inherited from failed casts. Never seed the new filter with them.
 _CACHE_VERSION = 2
+FLICK_GAIN_MIN = 0.5
+FLICK_GAIN_MAX = 40.0
 
 
 @dataclass
@@ -75,7 +77,9 @@ class FlickCalibration:
                 return None
             x, y = data["x"], data["y"]
             for value in (x, y):
-                if value is not None and (type(value) not in (float, int) or not 0.5 <= value <= 10.0):
+                if value is not None and (
+                    type(value) not in (float, int) or not FLICK_GAIN_MIN <= value <= FLICK_GAIN_MAX
+                ):
                     return None
             if x is None and y is None:
                 return None

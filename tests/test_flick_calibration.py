@@ -131,9 +131,11 @@ class FlickCalibrationTests(unittest.TestCase):
         store = FlickCalibration(('pond', 1920, 1200))
         store.path.parent.mkdir(parents=True)
         for data in ('{', '[]', '{"version":2,"x":true,"y":5}', '{"version":2,"x":NaN,"y":1}',
-                     '{"version":2,"x":11,"y":2}', '{"version":1,"x":8,"y":2}'):
+                     '{"version":2,"x":41,"y":2}', '{"version":1,"x":8,"y":2}'):
             store.path.write_text(data, encoding='utf8')
             self.assertIsNone(store.load())
+        self.assertTrue(store.save((24.5, 35.0), (True, True)))
+        self.assertEqual(store.load(), (24.5, 35.0))
         self.assertTrue(store.save((5, 6), (True, True)))
         with patch('maapetit.agent.flick_calibration.os.replace', side_effect=PermissionError):
             self.assertFalse(store.save((9, 9), (True, True)))
