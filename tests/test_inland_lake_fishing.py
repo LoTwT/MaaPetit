@@ -3917,6 +3917,113 @@ class InlandPatrolOscillationRegressionTests(unittest.TestCase):
             self.assertEqual(st, "ok")
             self.assertEqual(find_calls, 2)
 
+    def test_locked_aim_fish_detector_caches_water_mask_without_cv_white_line_and_invalidates(self) -> None:
+        frame = np.full((720, 1280, 3), 40, dtype=np.uint8)
+        water = np.full((720, 1280), 255, dtype=np.uint8)
+        wl = np.zeros((720, 1280), dtype=np.uint8)
+        seg_calls: list[bool] = []
+
+        class _FakeSeg:
+            def segment(self, _img: np.ndarray, *, refine_white_line_cv: bool = True) -> InlandSegResult:
+                seg_calls.append(refine_white_line_cv)
+                return InlandSegResult(wl, water, 0, water.size)
+
+        mono = [10.0]
+        seen_kwargs: list[dict[str, object]] = []
+
+        def _fake_detect(_img: np.ndarray, **kw: object) -> list[FishShadow]:
+            seen_kwargs.append(dict(kw))
+            return []
+
+        with (
+            patch.object(ilf.task_time, "monotonic", side_effect=lambda: mono[0]),
+            patch.object(ilf, "detect_inland_fish_shadows", side_effect=_fake_detect),
+        ):
+            aim_det = ilf._make_locked_aim_fish_detector(_FakeSeg())  # type: ignore[arg-type]
+            # 3 stationary ticks within refresh window -> only 1 segment call with refine_white_line_cv=False.
+            for _ in range(3):
+                aim_det(frame)
+                mono[0] += 0.1
+            self.assertEqual(seg_calls, [False])
+            self.assertEqual(len(seen_kwargs), 3)
+            self.assertTrue(all(kw.get("use_inland_seg") is False for kw in seen_kwargs))
+            self.assertTrue(all(kw.get("exclusion_mask") is not None for kw in seen_kwargs))
+
+            # Camera pan (large frame change) invalidates cache immediately.
+            shifted = np.full((720, 1280, 3), 120, dtype=np.uint8)
+            aim_det(shifted)
+            self.assertEqual(seg_calls, [False, False])
+
+            # TTL expiry invalidates cache cleanly.
+            mono[0] += 0.6
+            aim_det(shifted)
+            self.assertEqual(seg_calls, [False, False, False])
+
+    def test_patrol_low_water_frame_does_not_resegment_same_frame(self) -> None:
+        frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+        wl = np.zeros((720, 1280), dtype=np.uint8)
+        wl[100:520, 628:652] = 255
+        empty_water = np.zeros((720, 1280), dtype=np.uint8)
+        seg_calls: list[bool] = []
+
+        class _FakeSeg:
+            backend = "onnxruntime"
+
+            def segment(self, _img: np.ndarray, *, refine_white_line_cv: bool = True) -> InlandSegResult:
+                seg_calls.append(refine_white_line_cv)
+                return InlandSegResult(wl, empty_water, int(np.count_nonzero(wl)), 0)
+
+        class _MinimalRuntime:
+            display_profile = ilf.DisplayProfile.WINDOWED
+            capture_horizontal_scale = 1.0
+            capture_vertical_scale = 1.0
+            stopped = False
+            controller = object()
+            frame_viewport = None
+            _caps = 0
+
+            def capture(self) -> np.ndarray:
+                self._caps += 1
+                if self._caps >= 3:
+                    self.stopped = True
+                return frame
+
+            def sleep(self, _s: float) -> None:
+                return None
+
+            def log(self, *_a: object, **_kw: object) -> None:
+                return None
+
+            def find_text(self, *_a: object, **_kw: object) -> None:
+                return None
+
+        rt = _MinimalRuntime()
+        detect_kwargs: list[dict[str, object]] = []
+
+        def _fake_detect(_img: np.ndarray, **kw: object) -> list[FishShadow]:
+            detect_kwargs.append(dict(kw))
+            return []
+
+        with (
+            patch.object(ilf, "get_fish_detector", return_value=object()),
+            patch.object(ilf, "detect_inland_fish_shadows", side_effect=_fake_detect),
+            patch.object(ilf, "ensure_fishing_rod_equipped", return_value=True),
+            patch.object(ilf, "_clear_startup_blocking_popup", return_value=False),
+            patch.object(ilf, "ensure_walk_mode"),
+            patch.object(ilf, "pitch_to_top_down"),
+            patch.object(ilf, "_guard_patrol_frame", return_value=("ok", frame)),
+            patch.object(ilf, "_emit_inland_telemetry"),
+        ):
+            ilf.run_inland_lake_fishing(
+                rt,  # type: ignore[arg-type]
+                _PopupAdapterStub(),  # type: ignore[arg-type]
+                {"enable_sprint": False},
+                inland_segmenter=_FakeSeg(),  # type: ignore[arg-type]
+            )
+        # Startup capture (1) + patrol tick capture (1) — never a duplicate segment inside detect_inland_fish_shadows!
+        self.assertGreaterEqual(len(detect_kwargs), 1)
+        self.assertTrue(all(kw.get("use_inland_seg") is False for kw in detect_kwargs))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -124,6 +124,7 @@ from maapetit.agent.inland_fishing_vision import (
     SKIP_ZONE_OUT_OF_RANGE_TTL_S,
     SKIP_ZONE_TTL_S,
     SkipZone,
+    _build_inland_exclusion_mask,
     detect_inland_bobber,
     detect_inland_bobber_ripple,
     detect_inland_fish_shadows,
@@ -1366,6 +1367,53 @@ class _ContinuousLinePatrol:
         set_line_light(LineLight())
 
 
+def _make_locked_aim_fish_detector(
+    inland_seg: InlandSegmenterAI,
+    *,
+    refresh_interval_s: float = 0.55,
+    frame_diff_threshold: float = 12.0,
+) -> FishDetectorFn:
+    """Cache `water_mask` (without white-line CV refinement) and exclusion mask across a locked-camera aim."""
+    cached_water: Frame | None = None
+    cached_excl: Frame | None = None
+    cached_thumb: Frame | None = None
+    cached_at = -1e9
+    has_cached = False
+
+    def _detect(img: Frame) -> list[FishShadow]:
+        nonlocal cached_water, cached_excl, cached_thumb, cached_at, has_cached
+        if img.size == 0:
+            return []
+        now = task_time.monotonic()
+        thumb = img[::32, ::32]
+        stale = (
+            not has_cached
+            or (now - cached_at) >= refresh_interval_s
+            or cached_thumb is None
+            or cached_thumb.shape != thumb.shape
+            or float(np.abs(thumb.astype(np.int16) - cached_thumb.astype(np.int16)).mean())
+            > frame_diff_threshold
+        )
+        if stale:
+            with timed("seg_in_aim"):
+                seg = inland_seg.segment(img, refine_white_line_cv=False)
+            cached_water = seg.water_mask if (seg is not None and seg.water_px >= 2500) else None
+            cached_excl = _build_inland_exclusion_mask(
+                img, mask_route_line=True, water_mask=cached_water
+            )
+            cached_thumb = thumb.copy()
+            cached_at = now
+            has_cached = True
+        return detect_inland_fish_shadows(
+            img,
+            water_mask=cached_water,
+            exclusion_mask=cached_excl,
+            use_inland_seg=False,
+        )
+
+    return _detect
+
+
 def _confirm_inland_fish(
     runtime: Runtime,
     candidate: FishShadow,
@@ -1674,6 +1722,7 @@ def _fish_confirmed_target(
     cast_strategy_key: str = "",
     independent_tracker: CoastalAdaptiveTracker | None = None,
     recast_used: bool = False,
+    make_aim_fish_detector: Callable[[], FishDetectorFn] | None = None,
 ) -> _FishAttemptOutcome:
     """Run strict reticle aim -> cast -> bite wait -> reel -> settle for one confirmed inland fish."""
     exhausted_recoveries = 0
@@ -1706,6 +1755,7 @@ def _fish_confirmed_target(
         if direct_first_move and aim_engine != "independent":
             adaptive_tracker.begin_flick(runtime, "pond")
         ocean_side, cancel_dir = infer_cancel_hint(cur_target)
+        aim_fish_detector = make_aim_fish_detector() if make_aim_fish_detector is not None else detect_fish
         aim_start = task_time.monotonic() if direct_first_move else 0.0
         with timed("aim"):
             if aim_engine == "independent":
@@ -1721,7 +1771,7 @@ def _fish_confirmed_target(
                     ocean_side=ocean_side,
                     cancel_direction=cancel_dir,
                     target_quality=target_quality,
-                    fish_detector=detect_fish,
+                    fish_detector=aim_fish_detector,
                     abort_check=lambda _frame, _ret: stop_ctrl.timed_stop(),
                     verify_fish_before_release=verify_fish_before_release,
                     predictive_lead=predictive_lead,
@@ -1742,7 +1792,7 @@ def _fish_confirmed_target(
                     ocean_side=ocean_side,
                     cancel_direction=cancel_dir,
                     target_quality=target_quality,
-                    fish_detector=detect_fish,
+                    fish_detector=aim_fish_detector,
                     tracker=adaptive_tracker,
                     abort_check=lambda _frame, _ret: stop_ctrl.timed_stop(),
                     verify_fish_before_release=verify_fish_before_release,
@@ -2500,6 +2550,7 @@ def _run_confirmed_school_session(
     sampler: CoastalSampleCollector | None = None,
     cast_strategy_key: str = "",
     independent_tracker: CoastalAdaptiveTracker | None = None,
+    make_aim_fish_detector: Callable[[], FishDetectorFn] | None = None,
 ) -> tuple[Literal["continue", "stop", "stopped", "network_disconnected", "rod_equip_failed"], float]:
     """Approach shoreline air-wall, chain catches in the same pond, then step back onto the white line."""
     retrying_range = counters.range_retry is not None
@@ -2572,6 +2623,7 @@ def _run_confirmed_school_session(
             cast_strategy_key=cast_strategy_key,
             independent_tracker=independent_tracker,
             recast_used=retrying_range,
+            make_aim_fish_detector=make_aim_fish_detector,
         )
         retrying_range = False
         if outcome.status == "retry_route":
@@ -2899,6 +2951,7 @@ def run_inland_lake_fishing(
         *,
         for_escape: bool = False,
         conf_fish: float | None = None,
+        allow_seg: bool = True,
     ) -> list[FishShadow]:
         if fish_detector_fn is not None:
             return detect_fish(img)
@@ -2912,9 +2965,15 @@ def run_inland_lake_fishing(
             conf_fish=eff_conf,
             mask_route_line=not for_escape,
             water_mask=water_mask,
-            use_inland_seg=(water_mask is None and inland_seg is not None),
+            use_inland_seg=(allow_seg and water_mask is None and inland_seg is not None),
             inland_segmenter=inland_seg,
         )
+
+    make_aim_fish_detector: Callable[[], FishDetectorFn] | None = (
+        (lambda: _make_locked_aim_fish_detector(inland_seg))
+        if (fish_detector_fn is None and inland_seg is not None)
+        else None
+    )
 
     detect_weak_fish: Callable[[Frame, Frame], list[FishShadow]] | None = (
         (
@@ -3194,7 +3253,11 @@ def run_inland_lake_fishing(
             can_scan_fish = now_t >= skip_fish_until
             castable = (
                 filter_castable_inland_fishes(
-                    _detect_fish_with_water(frame, water_mask=water_mask),
+                    _detect_fish_with_water(
+                        frame,
+                        water_mask=water_mask,
+                        allow_seg=(seg_res is None),
+                    ),
                     target_quality=target_quality,
                     skip_zones=skip_zones,
                     now=now_t,
@@ -3247,7 +3310,7 @@ def run_inland_lake_fishing(
                             plan_frame=_plan_frame,
                             detect_fish=detect_fish,
                             detect_fish_with_water=lambda img, wm: _detect_fish_with_water(
-                                img, water_mask=wm, for_escape=True
+                                img, water_mask=wm, for_escape=True, allow_seg=False
                             ),
                             detect_weak_fish=detect_weak_fish,
                             c_vision=c_vision,
@@ -3276,6 +3339,7 @@ def run_inland_lake_fishing(
                             sampler=sampler,
                             cast_strategy_key=cast_strategy.key,
                             independent_tracker=independent_tracker,
+                            make_aim_fish_detector=make_aim_fish_detector,
                         )
                         if new_skip_until > skip_fish_until:
                             skip_fish_until = new_skip_until
