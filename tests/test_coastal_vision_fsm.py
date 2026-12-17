@@ -958,13 +958,13 @@ class ReticleServoAndAimFsmTests(unittest.TestCase):
         self.assertEqual(plan_fast, cv_mod._ReleaseCancelled(reason="out_of_range", on_red=True, target=None))
         self.assertEqual(moves, [])
 
-        # 2. Not on red with cancel_direction='down' -> pulls gain-scaled 450 counts split into <=260 chunks.
-        ev_water = cv_mod._AimEvidence(last_frame=frame, last_ret=cv_mod.CastReticle("miss", 640, 200, 0.9, 0.5, 4, 80))
+        # 2. Missing reticle (fast_red_release=False) with scaled_down_pull=True still pulls gain-scaled 450 counts split <=260.
+        ev_missing = cv_mod._AimEvidence(last_frame=frame, last_ret=None)
         plan_pull = cv_mod._execute_cancel_pull(
-            cv_mod._ExitNeedCancelPull(reason="out_of_range", abort_triggered=False, target=None),
+            cv_mod._ExitNeedCancelPull(reason="no_reticle", abort_triggered=False, target=None),
             runtime=rt,  # type: ignore[arg-type]
             servo=servo,
-            evidence=ev_water,
+            evidence=ev_missing,
             detect_reticle=lambda *_a: cv_mod.CastReticle("red", 640, 420, 0.9, 0.8, 0, 100),
             move_fn=lambda _c, dx, dy, **_kw: moves.append((dx, dy)),
             ocean_side=None,
@@ -972,9 +972,10 @@ class ReticleServoAndAimFsmTests(unittest.TestCase):
             verify_fish_before_release=True,
             quality_policy="all",
             track_coastal_target=True,
-            fast_red_release=True,
+            fast_red_release=False,
+            scaled_down_pull=True,
         )
-        self.assertEqual(plan_pull, cv_mod._ReleaseCancelled(reason="out_of_range", on_red=True, target=None))
+        self.assertEqual(plan_pull, cv_mod._ReleaseCancelled(reason="no_reticle", on_red=True, target=None))
         self.assertEqual(sum(dy for _, dy in moves), 450)
         self.assertTrue(all(abs(dy) <= 260 for _, dy in moves))
 
@@ -1098,6 +1099,7 @@ class ReticleServoAndAimFsmTests(unittest.TestCase):
             )
         self.assertEqual(len(cancel_kwargs), 1)
         self.assertFalse(cancel_kwargs[0]["fast_red_release"])
+        self.assertTrue(cancel_kwargs[0]["scaled_down_pull"])
 
     def test_persistent_red_stuck_counts_five_stalled_moves_and_resets_on_progress_or_missing(self) -> None:
         frame = np.zeros((720, 1280, 3), dtype=np.uint8)
@@ -1170,6 +1172,23 @@ class ReticleServoAndAimFsmTests(unittest.TestCase):
         res2, logs2 = _run(reset_seq)
         self.assertEqual(res2.status, "hit_cast")
         self.assertFalse(any("不可抛红区" in m for m in logs2))
+
+        # 3. Normal progress (>=18px) after 4 stalled reds resets counter -> continues cleanly to hit!
+        progress_seq: list[cv_mod.CastReticle | None] = [
+            cv_mod.CastReticle("miss", 500, 340, 0.9, 0.4, 8, 50),
+            cv_mod.CastReticle("red", 620, 340, 0.9, 0.8, 0, 100),
+            cv_mod.CastReticle("red", 620, 340, 0.9, 0.8, 0, 100),   # baseline
+            cv_mod.CastReticle("red", 630, 340, 0.9, 0.8, 0, 100),   # stalled #1
+            cv_mod.CastReticle("red", 640, 340, 0.9, 0.8, 0, 100),   # stalled #2
+            cv_mod.CastReticle("red", 650, 340, 0.9, 0.8, 0, 100),   # stalled #3
+            cv_mod.CastReticle("red", 660, 340, 0.9, 0.8, 0, 100),   # stalled #4
+            cv_mod.CastReticle("red", 690, 340, 0.9, 0.8, 0, 100),   # +30px progress -> resets streak to 0!
+            cv_mod.CastReticle("red", 700, 340, 0.9, 0.8, 0, 100),   # stalled #1 (not 5!)
+            cv_mod.CastReticle("hit", 900, 340, 0.95, 0.97, 0, 195), # lands hit!
+        ]
+        res3, logs3 = _run(progress_seq)
+        self.assertEqual(res3.status, "hit_cast")
+        self.assertFalse(any("不可抛红区" in m for m in logs3))
 
 
 if __name__ == "__main__":

@@ -4666,6 +4666,7 @@ def _execute_cancel_pull(
     quality_policy: str,
     track_coastal_target: bool,
     fast_red_release: bool = False,
+    scaled_down_pull: bool = False,
 ) -> _ReleasePlan:
     """Drag reticle onto dry land (`red`) before release, allowing safe opportunistic hits."""
     reason = exit_state.reason
@@ -4718,10 +4719,10 @@ def _execute_cancel_pull(
     if cancel_direction == "down":
         pull_dy = (
             max(240, min(520, int(round(90.0 * servo.gain_y))))
-            if fast_red_release
+            if scaled_down_pull
             else 240
         )
-        attempts = 6 if fast_red_release else 5
+        attempts = 6 if scaled_down_pull else 5
         for _ in range(attempts):
             if runtime.stopped:
                 return _ReleaseStopped(frame=evidence.last_frame)
@@ -5638,6 +5639,7 @@ def aim_and_cast_reticle(
                 quality_policy=quality_policy,
                 track_coastal_target=track_coastal_target,
                 fast_red_release=trace_approach and ret_fresh_after_move,
+                scaled_down_pull=trace_approach,
             )
     finally:
         set_left_hold(adapter, False, allow_background=False)
