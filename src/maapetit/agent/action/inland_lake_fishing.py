@@ -231,6 +231,9 @@ PIVOT_ESCAPE_FLIP_STREAK: int = 3
 PIVOT_ESCAPE_FLIP_MAX_BEARING_DEG: float = 22.0
 PIVOT_ESCAPE_MAX_TICKS: int = 10
 PIVOT_ESCAPE_MAX_BEARING_DEG: float = 35.0
+PIVOT_HARD_MAX_TICKS: int = 16
+PIVOT_HARD_ESCAPE_MAX_BEARING_DEG: float = 55.0
+PIVOT_DAMPED_MIN_ESCAPE_TICKS: int = 6
 MISSING_LINE_RESET_STREAK: int = 2
 MISSING_LINE_STABLE_BEARING_DEG: float = 45.0
 MAX_NON_PROGRESS_SEARCH_TICKS: int = 16
@@ -738,6 +741,8 @@ class _ContinuousLinePatrol:
         self._one_shot_done: bool = False
         self._pivot_ticks: int = 0
         self._pivot_flip_streak: int = 0
+        self._pivot_same_dir_streak: int = 0
+        self._pivot_damped_min_streak: int = 0
         self._pivot_last_sign: int = 0
         self._missing_recovery_streak: int = 0
         self._missing_search_step: int = 0
@@ -1121,6 +1126,8 @@ class _ContinuousLinePatrol:
             self.pivoting = False
             self._pivot_ticks = 0
             self._pivot_flip_streak = 0
+            self._pivot_same_dir_streak = 0
+            self._pivot_damped_min_streak = 0
             self._pivot_last_sign = 0
             self.dead_end_ticks += 1
             self.straight_ticks = 0
@@ -1170,6 +1177,8 @@ class _ContinuousLinePatrol:
             self.pivoting = False
             self._pivot_ticks = 0
             self._pivot_flip_streak = 0
+            self._pivot_same_dir_streak = 0
+            self._pivot_damped_min_streak = 0
             self._pivot_last_sign = 0
             self.missing_ticks += 1
             self._missing_recovery_streak = 0
@@ -1244,15 +1253,26 @@ class _ContinuousLinePatrol:
                 self.pivoting = False
                 self._pivot_ticks = 0
                 self._pivot_flip_streak = 0
+                self._pivot_same_dir_streak = 0
+                self._pivot_damped_min_streak = 0
                 self._pivot_last_sign = 0
                 self.stop_walk(adapter)
                 return ("corner_needs_camera", 0.0)
             cur_sign = 1 if plan.bearing_deg >= 0.0 else -1
-            if self.pivoting and self._pivot_last_sign != 0 and cur_sign != self._pivot_last_sign:
-                self._pivot_flip_streak += 1
+            if self.pivoting and self._pivot_last_sign != 0:
+                if cur_sign != self._pivot_last_sign:
+                    self._pivot_flip_streak += 1
+                    self._pivot_same_dir_streak = 0
+                else:
+                    self._pivot_same_dir_streak += 1
+                    if self._pivot_same_dir_streak >= 2 and self._pivot_flip_streak > 0:
+                        self._pivot_flip_streak -= 1
+                        self._pivot_same_dir_streak = 0
             elif not self.pivoting:
                 self._pivot_ticks = 0
                 self._pivot_flip_streak = 0
+                self._pivot_same_dir_streak = 0
+                self._pivot_damped_min_streak = 0
             self._pivot_ticks += 1
             # Escape breaker: prevent infinite in-place oscillation if mouse sensitivity / lag causes a limit cycle.
             if self.pivoting and (
@@ -1264,9 +1284,27 @@ class _ContinuousLinePatrol:
                     self._pivot_ticks >= PIVOT_ESCAPE_MAX_TICKS
                     and abs(plan.bearing_deg) <= PIVOT_ESCAPE_MAX_BEARING_DEG
                 )
+                or (
+                    (
+                        self._pivot_ticks >= PIVOT_HARD_MAX_TICKS
+                        or self._pivot_damped_min_streak >= PIVOT_DAMPED_MIN_ESCAPE_TICKS
+                    )
+                    and abs(plan.bearing_deg) <= PIVOT_HARD_ESCAPE_MAX_BEARING_DEG
+                )
             ):
                 need_pivot = False
                 yaw_dx = 0
+            elif self.pivoting and (
+                self._pivot_ticks >= PIVOT_HARD_MAX_TICKS
+                or self._pivot_damped_min_streak >= PIVOT_DAMPED_MIN_ESCAPE_TICKS
+            ):
+                # Still far off-axis (>55°) after prolonged damped crawling: release damping so the
+                # next tick makes a clean full-strength turn instead of creeping at ±12 indefinitely.
+                self._pivot_flip_streak = 0
+                self._pivot_same_dir_streak = 0
+                self._pivot_damped_min_streak = 0
+                self._pivot_ticks = 0
+                self._reset_pivot_lock()
         if need_pivot:
             if self.pivot_lock_sign == 0:
                 self.pivot_lock_sign = 1 if plan.bearing_deg >= 0.0 else -1
@@ -1288,9 +1326,13 @@ class _ContinuousLinePatrol:
                 damped = int(round(yaw_dx * damp))
                 if abs(damped) < PIVOT_DAMPED_MIN_DX:
                     damped = PIVOT_DAMPED_MIN_DX if yaw_dx >= 0 else -PIVOT_DAMPED_MIN_DX
+                    self._pivot_damped_min_streak += 1
+                else:
+                    self._pivot_damped_min_streak = 0
                 yaw_dx = damped
                 one_shot_dx = None
             else:
+                self._pivot_damped_min_streak = 0
                 one_shot_dx = self._one_shot_dx(plan.bearing_deg, yaw_dx, last_pivot)
             if one_shot_dx is not None:
                 yaw_dx = one_shot_dx
@@ -1317,6 +1359,8 @@ class _ContinuousLinePatrol:
         self.pivoting = False
         self._pivot_ticks = 0
         self._pivot_flip_streak = 0
+        self._pivot_same_dir_streak = 0
+        self._pivot_damped_min_streak = 0
         self._pivot_last_sign = 0
         self.missing_ticks = 0
         self._missing_recovery_streak = 0
@@ -2467,7 +2511,7 @@ def _guard_patrol_frame(
         state.hidden_hud_diag_logged = False
 
     now_vitality = task_time.monotonic()
-    if (not patrol.walking) or now_vitality >= state.next_vitality_check_at:
+    if now_vitality >= state.next_vitality_check_at:
         state.next_vitality_check_at = now_vitality + VITALITY_OCR_INTERVAL_S
         if (
             runtime.find_text(

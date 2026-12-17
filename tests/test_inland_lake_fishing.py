@@ -3917,6 +3917,80 @@ class InlandPatrolOscillationRegressionTests(unittest.TestCase):
             self.assertEqual(st, "ok")
             self.assertEqual(find_calls, 2)
 
+            # Stationary/pivoting frames (walking=False) must ALSO remain throttled instead of running OCR every frame.
+            patrol.walking = False
+            for _ in range(5):
+                mono[0] += 0.1
+                st, _ = ilf._guard_patrol_frame(
+                    rt,  # type: ignore[arg-type]
+                    _PopupAdapterStub(),  # type: ignore[arg-type]
+                    patrol,
+                    idle_frame,
+                    f_vision=vision,  # type: ignore[arg-type]
+                    fd_vision=_DummyFoodVision(),  # type: ignore[arg-type]
+                    detector=_DummyDialogueDetector(),  # type: ignore[arg-type]
+                    net_guard=_DummyNetworkGuard(),  # type: ignore[arg-type]
+                    counters=counters,
+                    skip_zones=[],
+                    auto_eat=False,
+                    popup_state=state,
+                )
+                self.assertEqual(st, "ok")
+            self.assertEqual(find_calls, 2)
+
+    def test_pivot_oscillation_escapes_damped_min_deadlock_and_decays_flip_streak(self) -> None:
+        frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+        cam_moves: list[int] = []
+        patrol = ilf._ContinuousLinePatrol(camera_move_fn=lambda _c, dx, _dy, **_kw: cam_moves.append(int(dx)))
+        rt = SimpleNamespace(
+            controller=object(),
+            stopped=False,
+            sleep=lambda _s: None,
+            log=lambda *_a, **_kw: None,
+        )
+        ad = _PopupAdapterStub()
+        # Simulate oscillating bearing around ±40° (above legacy 35° escape cap) that previously spun ±12 for 58s.
+        statuses: list[str] = []
+        for idx in range(18):
+            bearing = 42.0 if idx % 2 == 0 else -42.0
+            plan = ilf.LineContour2DPlan(
+                found=True,
+                bearing_deg=bearing,
+                preview_bearing_deg=bearing,
+                dist_to_line_px=15.0,
+                reach_px=260.0,
+                at_dead_end=False,
+            )
+            st, _ = patrol.step(
+                rt, ad, frame, plan, now=10.0 + idx * 0.2, align_camera=True,
+                loop_at_end=True, has_fish_candidate=False, enable_sprint=False,
+            )  # type: ignore[arg-type]
+            statuses.append(st)
+            if st == "moved":
+                break
+        self.assertIn("moved", statuses)
+        self.assertLessEqual(len(statuses), 16)
+
+        # Monotonic turns after flipping must decay flip_streak so yaw_dx recovers instead of staying pinned at ±12.
+        patrol2 = ilf._ContinuousLinePatrol(camera_move_fn=lambda _c, dx, _dy, **_kw: None)
+        patrol2.pivoting = True
+        patrol2._pivot_last_sign = 1
+        patrol2._pivot_flip_streak = 5
+        plan_far = ilf.LineContour2DPlan(
+            found=True,
+            bearing_deg=70.0,
+            preview_bearing_deg=70.0,
+            dist_to_line_px=15.0,
+            reach_px=260.0,
+            at_dead_end=False,
+        )
+        for i in range(4):
+            patrol2.step(
+                rt, ad, frame, plan_far, now=20.0 + i * 0.2, align_camera=True,
+                loop_at_end=True, has_fish_candidate=False, enable_sprint=False,
+            )  # type: ignore[arg-type]
+        self.assertLess(patrol2._pivot_flip_streak, 5)
+
     def test_locked_aim_fish_detector_caches_water_mask_without_cv_white_line_and_invalidates(self) -> None:
         frame = np.full((720, 1280, 3), 40, dtype=np.uint8)
         water = np.full((720, 1280), 255, dtype=np.uint8)
