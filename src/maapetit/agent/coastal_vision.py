@@ -3924,6 +3924,9 @@ class _ReticleServo:
         def learn(axis: int, sent: int, delta: int, gain: float) -> float | None:
             if abs(sent) < 40 or (self.flick and (abs(sent) < 60 or ret.state == "red")):
                 return None
+            if self.flick and direct and axis == 1 and abs(sent) < 200:
+                self._gain_candidate.pop(axis, None)
+                return None
             if abs(delta) < (12 if self.flick else 6):
                 # A substantial command with no travel may have hit the cast limit.
                 # Unlike a tiny adjustment, it invalidates the earlier estimate.
@@ -3970,7 +3973,7 @@ class _ReticleServo:
                             weight = 0.25
                         return gain + weight * (target_gain - gain)
                 return None
-            if self.flick and direct and abs(sent) < (200 if axis == 1 else 120):
+            if self.flick and direct and abs(sent) < 120:
                 return None
             if not direct:
                 self._tracker.clear_correction_gain(axis)
@@ -5163,8 +5166,10 @@ def aim_and_cast_reticle(
     center_nudges_done = 0
     red_stuck_streak = 0
     last_red_gap: float | None = None
+    last_red_target_xy: tuple[float, float] | None = None
     last_flick_delta: tuple[int, int] | None = None
     post_flick_pullback_used = False
+    ret_fresh_after_move = False
 
     def _detect_reticle(img: Frame, hint: tuple[int, int] | None = None) -> CastReticle | None:
         return detect_runtime_reticle(coastal, runtime, img, hint_xy=hint)
@@ -5208,6 +5213,7 @@ def aim_and_cast_reticle(
 
             ret = _detect_reticle(frame, None if missing_ret_streak > 0 or retry_pixels is not None else servo.predict_hint())
             evidence.last_ret = ret
+            ret_fresh_after_move = ret is not None
             if abort_check is not None:
                 abort_reason = abort_check(frame, ret)
                 if abort_reason:
@@ -5219,7 +5225,14 @@ def aim_and_cast_reticle(
                     break
             if ret is None:
                 missing_ret_streak += 1
-                max_missing = 7 if unhide_upward_on_miss else 6
+                red_stuck_streak = 0
+                last_red_gap = None
+                last_red_target_xy = None
+                max_missing = (
+                    4
+                    if (trace_approach and (settling or post_flick_pullback_used))
+                    else (7 if unhide_upward_on_miss else 6)
+                )
                 if debug_hud.is_active():
                     debug_hud.update_fishing(
                         phase="aiming",
@@ -5240,19 +5253,20 @@ def aim_and_cast_reticle(
                         loop_exit = _ExitStaminaExhausted(frame=frame)
                         break
                 # After a large flick, a reticle clipped near the screen edge can disappear on
-                # the first settle frame; pull back half-way once to bring it back into view.
+                # the first settle frame; pull back (bounded) once to bring it back into view.
                 if trace_approach and settling and missing_ret_streak == 2 and last_flick_delta is not None:
                     pb_dx = max(-460, min(460, -last_flick_delta[0] // 2))
                     pb_dy = max(-260, min(260, -last_flick_delta[1] // 2))
                     last_flick_delta = None
                     if pb_dx != 0 or pb_dy != 0:
-                        runtime.log("首段大幅移动后准星短暂丢失，回拉半程尝试找回。", detail=True)
+                        runtime.log(f"首段大幅移动后准星短暂丢失，限幅回拉 ({pb_dx},{pb_dy}) 尝试找回。", detail=True)
                         servo.clear_history()
                         settling = False
                         post_flick_pullback_used = True
                         if trial is not None:
                             trial.rejected = "首段丢失回拉"
                         relative_camera(runtime.controller, pb_dx, pb_dy, humanize=False)
+                        ret_fresh_after_move = False
                         runtime.sleep(0.08)
                         continue
                 # On sunken inland ponds, the initial reticle can spawn tucked beneath the overhanging
@@ -5261,9 +5275,10 @@ def aim_and_cast_reticle(
                     if missing_ret_streak == 2:
                         runtime.log("未识别到抛竿落点，疑似被岸边草地遮挡，尝试上移落点显露。", detail=True)
                     relative_camera(runtime.controller, 0, -240, humanize=False)
+                    ret_fresh_after_move = False
                     runtime.sleep(0.09)
                     continue
-                if missing_ret_streak >= (4 if (trace_approach and (settling or post_flick_pullback_used)) else max_missing):
+                if missing_ret_streak >= max_missing:
                     runtime.log("按住抛竿后未识别到抛竿落点指示器，取消本次瞄准。", detail=True)
                     loop_exit = _ExitNeedCancelPull(
                         reason="no_reticle",
@@ -5369,11 +5384,10 @@ def aim_and_cast_reticle(
                     near_or_moving = gap <= _CAST_DIRECT_NEAR_PX or moving
                     runtime.sleep(_CAST_AIM_STEP_SETTLE_S if near_or_moving else _CAST_DIRECT_SAMPLE_GAP_S)
                     continue
+                overshot = ret.state != "hit" and servo.crossed_target(ret, cur_target)
                 if moving or duplicate:
                     servo.clear_history()
-                active_tracker.record_flick_result(
-                    overshot=ret.state != "hit" and servo.crossed_target(ret, cur_target),
-                )
+                active_tracker.record_flick_result(overshot=overshot)
 
             # Calibrate before processing a solid lock, including single-step hits.
             before_gain = (servo.gain_x, servo.gain_y)
@@ -5399,11 +5413,18 @@ def aim_and_cast_reticle(
 
             if trace_approach and ret.state == "red" and cur_target is not None:
                 red_gap = math.hypot(cur_target.x - ret.cx, cur_target.y - ret.cy)
-                if last_red_gap is not None and (last_red_gap - red_gap) < 18.0:
+                target_switched = (
+                    last_red_target_xy is not None
+                    and math.hypot(cur_target.x - last_red_target_xy[0], cur_target.y - last_red_target_xy[1]) > 40.0
+                )
+                if last_red_gap is None or target_switched:
+                    red_stuck_streak = 0
+                elif (last_red_gap - red_gap) < 18.0:
                     red_stuck_streak += 1
                 else:
-                    red_stuck_streak = 1
+                    red_stuck_streak = 0
                 last_red_gap = red_gap
+                last_red_target_xy = (cur_target.x, cur_target.y)
                 if red_stuck_streak >= 5:
                     runtime.log("落点持续停留在不可抛红区且未接近目标，提前放弃本次瞄准。", detail=True)
                     loop_exit = _ExitNeedCancelPull(
@@ -5415,6 +5436,7 @@ def aim_and_cast_reticle(
             else:
                 red_stuck_streak = 0
                 last_red_gap = None
+                last_red_target_xy = None
 
             # Gate incidental gold-target hits before the final release check. Ordinary casts
             # must not be gated against pre-aim coordinates: holding LMB shifts the camera
@@ -5457,6 +5479,7 @@ def aim_and_cast_reticle(
                 now_t = recheck_res.now_t
                 if recheck_res.center_nudge_used:
                     center_nudges_done += 1
+                    ret_fresh_after_move = False
                     if trial is not None:
                         trial.motion(direct=False, probing=False, retry=False)
                     if trace_approach:
@@ -5567,6 +5590,7 @@ def aim_and_cast_reticle(
                 runtime.controller, ret, move_delta[0], move_delta[1], move_fn=relative_camera,
                 between_chunks=(lambda: runtime.sleep(_CAST_CHUNK_GAP_S)) if need_chunk_gap else None,
             )
+            ret_fresh_after_move = False
             if trace_approach:
                 response = _CastResponse(task_time.monotonic() + _CAST_RESPONSE_TIMEOUT_S, near=near_correction)
             settling = step_outcome.direct
@@ -5613,7 +5637,7 @@ def aim_and_cast_reticle(
                 verify_fish_before_release=verify_fish_before_release,
                 quality_policy=quality_policy,
                 track_coastal_target=track_coastal_target,
-                fast_red_release=trace_approach,
+                fast_red_release=trace_approach and ret_fresh_after_move,
             )
     finally:
         set_left_hold(adapter, False, allow_background=False)

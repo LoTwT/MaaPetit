@@ -3949,10 +3949,26 @@ class InlandPatrolOscillationRegressionTests(unittest.TestCase):
             log=lambda *_a, **_kw: None,
         )
         ad = _PopupAdapterStub()
-        # Simulate oscillating bearing around ±40° (above legacy 35° escape cap) that previously spun ±12 for 58s.
+        # Enter pivoting via a >58° bearing first, then oscillate ±42° (above legacy 35° escape cap)
+        # that previously spun ±12 for 58s; verify multiple damped pivots occur and then escape to "moved".
+        enter_plan = ilf.LineContour2DPlan(
+            found=True,
+            bearing_deg=70.0,
+            preview_bearing_deg=70.0,
+            dist_to_line_px=15.0,
+            reach_px=260.0,
+            at_dead_end=False,
+        )
+        st0, _ = patrol.step(
+            rt, ad, frame, enter_plan, now=10.0, align_camera=True,
+            loop_at_end=True, has_fish_candidate=False, enable_sprint=False,
+        )  # type: ignore[arg-type]
+        self.assertEqual(st0, "pivoted")
+        self.assertTrue(patrol.pivoting)
+
         statuses: list[str] = []
         for idx in range(18):
-            bearing = 42.0 if idx % 2 == 0 else -42.0
+            bearing = -42.0 if idx % 2 == 0 else 42.0
             plan = ilf.LineContour2DPlan(
                 found=True,
                 bearing_deg=bearing,
@@ -3962,13 +3978,15 @@ class InlandPatrolOscillationRegressionTests(unittest.TestCase):
                 at_dead_end=False,
             )
             st, _ = patrol.step(
-                rt, ad, frame, plan, now=10.0 + idx * 0.2, align_camera=True,
+                rt, ad, frame, plan, now=10.2 + idx * 0.2, align_camera=True,
                 loop_at_end=True, has_fish_candidate=False, enable_sprint=False,
             )  # type: ignore[arg-type]
             statuses.append(st)
             if st == "moved":
                 break
-        self.assertIn("moved", statuses)
+        self.assertGreaterEqual(statuses.count("pivoted"), 4)
+        self.assertTrue(any(abs(dx) == ilf.PIVOT_DAMPED_MIN_DX for dx in cam_moves))
+        self.assertEqual(statuses[-1], "moved")
         self.assertLessEqual(len(statuses), 16)
 
         # Monotonic turns after flipping must decay flip_streak so yaw_dx recovers instead of staying pinned at ±12.

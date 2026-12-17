@@ -854,10 +854,19 @@ class ReticleServoAndAimFsmTests(unittest.TestCase):
         tracker.record_reticle_gain(3.4, 2.94)
         servo = cv_mod._ReticleServo(tracker, 1.0, flick=True)
 
-        # Tiny direct Y input (|dy| < 200) dominated by LMB camera pan must not drag gain_y down.
+        # Tiny direct Y input (|dy| < 200) dominated by LMB camera pan must not drag gain_y down,
+        # nor plant an anomaly candidate that gets promoted by a follow-up correction.
         r0 = cv_mod.CastReticle("miss", 370, 485, 0.9, 0.4, 8, 50)
         servo.send_split(object(), r0, 300, -140, move_fn=lambda *_a, **_kw: True)
         servo.calibrate(cv_mod.CastReticle("miss", 460, 440, 0.9, 0.4, 8, 50), direct=True)
+        self.assertAlmostEqual(servo.gain_y, 2.94, places=2)
+
+        r0b = cv_mod.CastReticle("miss", 370, 485, 0.9, 0.4, 8, 50)
+        servo.send_split(object(), r0b, 0, -150, move_fn=lambda *_a, **_kw: True)
+        r0c = cv_mod.CastReticle("miss", 370, 465, 0.9, 0.4, 8, 50)  # observed 7.5x, must NOT be seeded as candidate!
+        servo.calibrate(r0c, direct=True)
+        servo.send_split(object(), r0c, 0, -210, move_fn=lambda *_a, **_kw: True)
+        servo.calibrate(cv_mod.CastReticle("miss", 370, 435, 0.9, 0.4, 8, 50))
         self.assertAlmostEqual(servo.gain_y, 2.94, places=2)
 
         # Large vertical undershoot (observed 6.67 vs 2.94 = 2.27x) followed by consistent correction (7.0)
@@ -1015,9 +1024,152 @@ class ReticleServoAndAimFsmTests(unittest.TestCase):
                 unhide_upward_on_miss=True,
             )
         self.assertEqual(res.status, "hit_cast")
-        self.assertTrue(any("回拉半程尝试找回" in m for m in logs))
+        self.assertTrue(any("限幅回拉" in m for m in logs))
         self.assertFalse(any("抛竿前收心" in m for m in logs))
         self.assertTrue(any(dx < 0 and dy == 0 for dx, dy in moves))
+
+    def test_fast_settle_exit_preserves_overshoot_flag_and_stale_red_disables_fast_release(self) -> None:
+        # 1. R3: Far overshoot with 12px drift on sample 2 exits fast AND preserves flick_overran=True.
+        f1 = np.full((720, 1280, 3), 10, dtype=np.uint8)
+        f2 = np.full((720, 1280, 3), 30, dtype=np.uint8)
+        f3 = np.full((720, 1280, 3), 50, dtype=np.uint8)
+        frames = iter([f1, f1, f2, f3, f3])
+        target = cv_mod.FishShadow(640, 340, 400, 82, (620, 325, 40, 30), 160, False, "ai_fish")
+        tracker = cv_mod.CoastalAdaptiveTracker()
+        tracker.record_reticle_gain(3.5, 3.5)
+        rings = iter([
+            cv_mod.CastReticle("miss", 400, 340, 0.9, 0.4, 8, 50),  # start
+            cv_mod.CastReticle("miss", 700, 340, 0.9, 0.4, 8, 50),  # settle #1 (crossed 640)
+            cv_mod.CastReticle("miss", 712, 340, 0.9, 0.4, 8, 50),  # settle #2 (gap=72>50, drift=12<=18)
+            cv_mod.CastReticle("hit", 640, 340, 0.95, 0.97, 0, 195),  # hit
+        ])
+        rt = SimpleNamespace(
+            controller=object(), stopped=False, capture_vertical_scale=1.0,
+            capture=lambda: next(frames, f3), sleep=lambda _s: None,
+            log=lambda *_a, **_kw: None, find_text=lambda *_a, **_kw: None,
+        )
+        ad = SimpleNamespace(release=lambda: None, check=lambda: None)
+        cv_stub = SimpleNamespace(detect_cast_reticle=lambda *_a, **_kw: next(rings, None))
+        fv_stub = SimpleNamespace(tool_tab_ready=False, rod_action_ready=False)
+        with (
+            patch("maapetit.agent.fishing_vision.set_left_hold"),
+            patch("maapetit.agent.navigation.controller.relative_camera", return_value=True),
+        ):
+            res = cv_mod.aim_and_cast_reticle(
+                rt, ad, cv_stub, fv_stub,  # type: ignore[arg-type]
+                mode="strict", initial_target=target, ocean_side="right",
+                fish_detector=lambda _f: [target], tracker=tracker,
+                verify_fish_before_release=False, predictive_lead=False, direct_first_move=True,
+            )
+        self.assertEqual(res.status, "hit_cast")
+        self.assertTrue(tracker.flick_overran)
+
+        # 2. R1: Timeout right after moving off red must pass fast_red_release=False to _execute_cancel_pull.
+        clock = [0.0]
+
+        def _sleep_expire(s: float) -> None:
+            clock[0] += s + 10.0
+
+        rt_timeout = SimpleNamespace(
+            controller=object(), stopped=False, capture_vertical_scale=1.0,
+            capture=lambda: f1, sleep=_sleep_expire,
+            log=lambda *_a, **_kw: None, find_text=lambda *_a, **_kw: None,
+        )
+        cancel_kwargs: list[dict[str, object]] = []
+
+        def _fake_cancel(*_a, **kw):
+            cancel_kwargs.append(dict(kw))
+            return cv_mod._ReleaseCancelled(reason="timeout", on_red=False, target=None)
+
+        with (
+            patch("maapetit.agent.fishing_vision.set_left_hold"),
+            patch("maapetit.agent.navigation.controller.relative_camera", return_value=True),
+            patch("maapetit.agent.task_control.task_time.monotonic", side_effect=lambda: clock[0]),
+            patch.object(cv_mod, "_execute_cancel_pull", side_effect=_fake_cancel),
+            patch.object(cv_mod, "_settle_cancelled_release", return_value=cv_mod.AimResult("cancelled", f1, cancel_reason="timeout")),
+        ):
+            cv_mod.aim_and_cast_reticle(
+                rt_timeout, ad,
+                SimpleNamespace(detect_cast_reticle=lambda *_a, **_kw: cv_mod.CastReticle("red", 500, 340, 0.9, 0.8, 0, 100)),
+                fv_stub,  # type: ignore[arg-type]
+                mode="strict", timeout_s=4.5, initial_target=target, ocean_side="right",
+                fish_detector=lambda _f: [target], tracker=cv_mod.CoastalAdaptiveTracker(),
+                verify_fish_before_release=False, predictive_lead=False, direct_first_move=True,
+            )
+        self.assertEqual(len(cancel_kwargs), 1)
+        self.assertFalse(cancel_kwargs[0]["fast_red_release"])
+
+    def test_persistent_red_stuck_counts_five_stalled_moves_and_resets_on_progress_or_missing(self) -> None:
+        frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+        target = cv_mod.FishShadow(900, 340, 400, 82, (880, 325, 40, 30), 260, False, "ai_fish")
+        ad = SimpleNamespace(release=lambda: None, check=lambda: None)
+        fv_stub = SimpleNamespace(tool_tab_ready=False, rod_action_ready=False)
+
+        def _run(seq: list[cv_mod.CastReticle | None]) -> tuple[cv_mod.AimResult, list[str]]:
+            rings = iter(seq)
+            logs: list[str] = []
+            # Distinct frames so awaiting_response won't treat frames as frozen.
+            idx = [0]
+
+            def _cap() -> np.ndarray:
+                idx[0] += 1
+                return np.full((720, 1280, 3), idx[0] % 200, dtype=np.uint8)
+
+            rt = SimpleNamespace(
+                controller=object(), stopped=False, capture_vertical_scale=1.0,
+                capture=_cap, sleep=lambda _s: None,
+                log=lambda m, **_kw: logs.append(m), find_text=lambda *_a, **_kw: None,
+            )
+            tracker = cv_mod.CoastalAdaptiveTracker()
+            tracker.record_reticle_gain(3.5, 3.5)
+            with (
+                patch("maapetit.agent.fishing_vision.set_left_hold"),
+                patch("maapetit.agent.navigation.controller.relative_camera", return_value=True),
+                patch.object(cv_mod, "_execute_cancel_pull", return_value=cv_mod._ReleaseCancelled(reason="out_of_range", on_red=True, target=None)),
+                patch.object(cv_mod, "_settle_cancelled_release", side_effect=lambda plan, **_kw: cv_mod.AimResult("cancelled", frame, cancel_reason=plan.reason)),
+            ):
+                res = cv_mod.aim_and_cast_reticle(
+                    rt, ad,
+                    SimpleNamespace(detect_cast_reticle=lambda *_a, **_kw: next(rings, None)),
+                    fv_stub,  # type: ignore[arg-type]
+                    mode="strict", initial_target=target, ocean_side="right",
+                    fish_detector=lambda _f: [target], tracker=tracker,
+                    verify_fish_before_release=False, predictive_lead=False, direct_first_move=True,
+                )
+            return res, logs
+
+        # 1. Baseline red + 5 stalled closed-loop red observations (each moving only 10px < 18px) -> early exit!
+        stalled_seq: list[cv_mod.CastReticle | None] = [
+            cv_mod.CastReticle("miss", 500, 340, 0.9, 0.4, 8, 50),  # start (direct move)
+            cv_mod.CastReticle("red", 620, 340, 0.9, 0.8, 0, 100),   # settle #1
+            cv_mod.CastReticle("red", 620, 340, 0.9, 0.8, 0, 100),   # settle #2 -> baseline (streak=0)
+            cv_mod.CastReticle("red", 630, 340, 0.9, 0.8, 0, 100),   # stalled #1
+            cv_mod.CastReticle("red", 640, 340, 0.9, 0.8, 0, 100),   # stalled #2
+            cv_mod.CastReticle("red", 650, 340, 0.9, 0.8, 0, 100),   # stalled #3
+            cv_mod.CastReticle("red", 660, 340, 0.9, 0.8, 0, 100),   # stalled #4
+            cv_mod.CastReticle("red", 670, 340, 0.9, 0.8, 0, 100),   # stalled #5 -> early out_of_range!
+        ]
+        res1, logs1 = _run(stalled_seq)
+        self.assertEqual(res1.status, "cancelled")
+        self.assertEqual(res1.cancel_reason, "out_of_range")
+        self.assertTrue(any("不可抛红区" in m for m in logs1))
+
+        # 2. Missing frame after 4 stalled reds resets counter -> next red does NOT trigger early exit, reaches hit!
+        reset_seq: list[cv_mod.CastReticle | None] = [
+            cv_mod.CastReticle("miss", 500, 340, 0.9, 0.4, 8, 50),
+            cv_mod.CastReticle("red", 620, 340, 0.9, 0.8, 0, 100),
+            cv_mod.CastReticle("red", 620, 340, 0.9, 0.8, 0, 100),   # baseline
+            cv_mod.CastReticle("red", 630, 340, 0.9, 0.8, 0, 100),   # stalled #1
+            cv_mod.CastReticle("red", 640, 340, 0.9, 0.8, 0, 100),   # stalled #2
+            cv_mod.CastReticle("red", 650, 340, 0.9, 0.8, 0, 100),   # stalled #3
+            cv_mod.CastReticle("red", 660, 340, 0.9, 0.8, 0, 100),   # stalled #4
+            None,                                                    # missing -> resets streak!
+            cv_mod.CastReticle("red", 670, 340, 0.9, 0.8, 0, 100),   # new baseline (not early exit!)
+            cv_mod.CastReticle("hit", 900, 340, 0.95, 0.97, 0, 195), # lands hit!
+        ]
+        res2, logs2 = _run(reset_seq)
+        self.assertEqual(res2.status, "hit_cast")
+        self.assertFalse(any("不可抛红区" in m for m in logs2))
 
 
 if __name__ == "__main__":
