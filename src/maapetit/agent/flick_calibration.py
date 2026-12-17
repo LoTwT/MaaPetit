@@ -16,6 +16,8 @@ GainPair = tuple[float | None, float | None]
 
 # V1 could save gains inherited from failed casts. Never seed the new filter with them.
 _CACHE_VERSION = 2
+FLICK_GAIN_MIN = 0.5
+FLICK_GAIN_MAX = 40.0
 
 
 @dataclass
@@ -26,6 +28,7 @@ class FlickTrial:
     values: list[float | None] = field(default_factory=lambda: [None, None])
     corrections: int = 0
     rejected: str = ""
+    recovery: bool = False
 
     def motion(self, *, direct: bool, probing: bool, retry: bool) -> None:
         if not direct:
@@ -34,7 +37,7 @@ class FlickTrial:
             self.rejected = "限幅重试"
         elif probing:
             self.rejected = "微扫探测"
-        elif self.corrections > 3 and not self.rejected:
+        elif self.corrections > (6 if self.recovery else 3) and not self.rejected:
             self.rejected = "多次纠偏"
 
 
@@ -74,7 +77,9 @@ class FlickCalibration:
                 return None
             x, y = data["x"], data["y"]
             for value in (x, y):
-                if value is not None and (type(value) not in (float, int) or not 0.5 <= value <= 10.0):
+                if value is not None and (
+                    type(value) not in (float, int) or not FLICK_GAIN_MIN <= value <= FLICK_GAIN_MAX
+                ):
                     return None
             if x is None and y is None:
                 return None

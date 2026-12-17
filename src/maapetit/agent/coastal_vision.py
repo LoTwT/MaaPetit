@@ -27,7 +27,13 @@ import cv2
 import numpy as np
 
 from maapetit.agent.img_types import Frame, MaskBool
-from maapetit.agent.flick_calibration import FlickCalibration, FlickTrial, GainHistory
+from maapetit.agent.flick_calibration import (
+    FLICK_GAIN_MAX,
+    FLICK_GAIN_MIN,
+    FlickCalibration,
+    FlickTrial,
+    GainHistory,
+)
 from maapetit.agent.coastal_ai import get_coastal_segmenter, get_fish_detector, get_reticle_classifier
 from maapetit.agent import debug_hud
 from maapetit.agent.daily.runtime import RESOURCE
@@ -514,8 +520,14 @@ class CoastalAdaptiveTracker:
         self._correction_gain.clear()
         if self._flick_trial is not None:
             self._flick_trial.previous_candidates.clear()
-            self._flick_trial.rejected = "过冲回退"
-        self._reticle_samples = (0, 0)
+            self._flick_trial.recovery = True
+        sx, sy = self._reticle_samples
+        self._reticle_samples = (min(1, sx), min(1, sy))
+        if self._reticle_gain is not None:
+            self._gain_history = GainHistory((
+                self._reticle_gain.x if sx else None,
+                self._reticle_gain.y if sy else None,
+            ))
         return False
 
     @property
@@ -564,8 +576,8 @@ class CoastalAdaptiveTracker:
     ) -> None:
         """Persist bounded horizontal/vertical reticle gain across casts."""
         gain = _ReticleGain(
-            x=round(max(0.5, min(10.0, float(gain_x))), 4),
-            y=round(max(0.5, min(10.0, float(gain_y))), 4),
+            x=round(max(FLICK_GAIN_MIN, min(FLICK_GAIN_MAX, float(gain_x))), 4),
+            y=round(max(FLICK_GAIN_MIN, min(FLICK_GAIN_MAX, float(gain_y))), 4),
         )
         if self._flick_trial is not None:
             # The servo already owns the live correction. Do not publish it yet.
@@ -3793,7 +3805,7 @@ class _ReticleServo:
                 return None
             candidate = self._gain_candidate.pop(axis, None)
             observed = sent / delta
-            if not 0.35 <= observed <= 12.0:
+            if not 0.35 <= observed <= FLICK_GAIN_MAX:
                 return None
             # Reject delayed input and travel clipped at the cast boundary independently
             # per axis. Retain the motion history for clamp detection.
@@ -3817,7 +3829,7 @@ class _ReticleServo:
                 # corrections instead of requiring either to agree with that move.
                 scale = self._vertical_scale if axis else 1.0
                 normalized = observed * scale
-                if abs(sent) >= 120 and 0.5 <= normalized <= 10.0:
+                if abs(sent) >= 120 and FLICK_GAIN_MIN <= normalized <= FLICK_GAIN_MAX:
                     confirmed = self._tracker.confirm_correction_gain(axis, normalized)
                     if confirmed is not None:
                         # High ratios near the cast boundary can be transient. Once
@@ -3891,7 +3903,11 @@ class _ReticleServo:
         if motion_sample is None:
             return False
         sent_dx, sent_dy, drx, dry = motion_sample
-        return math.hypot(sent_dx, sent_dy) >= 90.0 and math.hypot(drx, dry) < 6.0
+        expected = math.hypot(
+            sent_dx / max(self.gain_x, 0.1),
+            sent_dy / max(self.gain_y, 0.1),
+        )
+        return expected >= 20.0 and math.hypot(drx, dry) < 6.0
 
     def has_motion_sample(self, ret: CastReticle) -> bool:
         return self._history.motion_sample(ret) is not None
@@ -3905,9 +3921,12 @@ class _ReticleServo:
         *,
         move_fn: Callable[..., object],
     ) -> None:
+        self._history.clear()
         self._sample_consumed = False
+        if move_fn(controller, dx, dy, humanize=False) is False:
+            self._gain_candidate.clear()
+            return
         self._history.record(ret, (dx, dy))
-        move_fn(controller, dx, dy, humanize=False)
 
     def send_split(
         self,
@@ -3952,7 +3971,13 @@ class _ReticleServo:
             # On high-sensitivity devices retain a margin while reversing overshoot.
             if self._tracker.flick_overran:
                 fraction = min(fraction, 0.90)
-            budget = (4, 7, 10)[self._tracker.direct_confidence(ex, ey)]
+            confidence = self._tracker.direct_confidence(ex, ey)
+            budget = (4, 7, 10)[confidence]
+            if confidence >= 1:
+                gain_scale = max(self.gain_x, self.gain_y) / 6.0
+                if gain_scale > 1.0:
+                    cap = 16 if confidence == 1 else 24
+                    budget = min(cap, max(budget, int(math.ceil(budget * gain_scale))))
             limit = max(abs(dx) / (budget * 460), abs(dy) / (budget * 260))
             if limit > 1.0:
                 fraction = min(fraction, 1.0 / limit)
@@ -3965,19 +3990,28 @@ class _ReticleServo:
             scale_boost = 0.92 if ret.state == "red" else 0.85
             max_dx = 460 if ret.state == "red" else 320
             max_dy = 250 if ret.state == "red" else 210
+            px_dx = 115.0 if ret.state == "red" else 80.0
+            px_dy = 62.5 if ret.state == "red" else 52.5
         elif dist > 75.0:
             scale_boost = 0.68
             max_dx = 260
             max_dy = 180
+            px_dx = 65.0
+            px_dy = 45.0
         else:
             scale_boost = 0.85 if center else 0.55
             max_dx = 160
             max_dy = 125
-        if not self.calibrated:
+            px_dx = 40.0
+            px_dy = 31.25
+        if self.calibrated:
+            max_dx = max(max_dx, min(4000, int(round(px_dx * self.gain_x))))
+            max_dy = max(max_dy, min(2080, int(round(px_dy * self.gain_y))))
+        else:
             scale_boost = min(scale_boost, 0.78)
             max_dx = min(max_dx, 360)
         dx = int(max(-max_dx, min(max_dx, round(ex * self.gain_x * scale_boost))))
-        # Note: relative_camera caps |dy| <= 300; stay safely within +-260.
+        # Note: relative_camera caps |dy| <= 300; send_split divides larger vertical steps safely.
         dy = int(max(-max_dy, min(max_dy, round(ey * self.gain_y * scale_boost))))
         if dx == 0 and abs(ex) >= 5.0:
             dx = 24 if ex > 0 else -24
@@ -3989,8 +4023,10 @@ class _ReticleServo:
         off_x, off_y = _MICRO_SWEEP_OFFSETS[phase.step - 1]
         probe_x = phase.anchor[0] + off_x * phase.scale
         probe_y = phase.anchor[1] + off_y * phase.scale
-        dx = int(max(-320, min(320, round((probe_x - ret.cx) * self.gain_x))))
-        dy = int(max(-220, min(220, round((probe_y - ret.cy) * self.gain_y))))
+        max_dx = max(320, min(3200, int(round(80.0 * self.gain_x)))) if self.calibrated else 320
+        max_dy = max(220, min(1560, int(round(55.0 * self.gain_y)))) if self.calibrated else 220
+        dx = int(max(-max_dx, min(max_dx, round((probe_x - ret.cx) * self.gain_x))))
+        dy = int(max(-max_dy, min(max_dy, round((probe_y - ret.cy) * self.gain_y))))
         return (dx, dy)
 
     def try_nudge_with_rollback(
@@ -4652,7 +4688,15 @@ def _confirm_verified_hit(
                 dx = round(edge_x * step * servo.gain_x)
                 dy = round(edge_y * step * servo.gain_y)
                 next_phase = _ApproachTarget(target=_TrackedFish.from_live(nearby, monotonic_fn()))
-                servo.send_single(runtime.controller, recheck_ret, dx, dy, move_fn=move_fn)
+                need_chunk_gap = abs(dx) > 460 or abs(dy) > 260
+                servo.send_split(
+                    runtime.controller,
+                    recheck_ret,
+                    dx,
+                    dy,
+                    move_fn=move_fn,
+                    between_chunks=(lambda: runtime.sleep(_CAST_CHUNK_GAP_S)) if need_chunk_gap else None,
+                )
                 runtime.log(
                     f"抛竿前收心：鱼影偏离落点中心 {edge_dist:.0f}px，微调一次后重新确认。",
                     detail=True,
@@ -5257,9 +5301,10 @@ def aim_and_cast_reticle(
                     direct=step_outcome.direct, retry=retry_now,
                     probing=isinstance(phase, _MicroProbing) and phase.step > 0,
                 )
+            need_chunk_gap = step_outcome.direct or abs(move_delta[0]) > 460 or abs(move_delta[1]) > 260
             servo.send_split(
                 runtime.controller, ret, move_delta[0], move_delta[1], move_fn=relative_camera,
-                between_chunks=(lambda: runtime.sleep(_CAST_CHUNK_GAP_S)) if step_outcome.direct else None,
+                between_chunks=(lambda: runtime.sleep(_CAST_CHUNK_GAP_S)) if need_chunk_gap else None,
             )
             if trace_approach:
                 response = _CastResponse(task_time.monotonic() + _CAST_RESPONSE_TIMEOUT_S, near=near_correction)
