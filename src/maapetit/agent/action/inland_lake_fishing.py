@@ -196,7 +196,7 @@ ESCAPE_EMPTY_MISS_STREAK: int = 5
 ESCAPE_MIN_WATER_PX_FOR_EMPTY: int = 10000
 ESCAPE_WEAK_RECHECK_CONF_FISH: float = 0.16
 RECAST_SEARCH_RADIUS_PX: float = 300.0
-MAX_CHAINED_SCHOOL_CATCHES: int = 5
+MAX_CHAINED_SCHOOL_CATCHES: int = 8
 MAX_MISSING_LINE_TICKS: int = 12
 MAX_TURNAROUND_STREAK: int = 2
 DEAD_END_CONFIRM_TICKS: int = 3
@@ -417,6 +417,8 @@ class _ShoreApproachResult:
     cum_dx: float
     cum_dy: float
     hit_airwall: bool
+    water_mask: Frame | None = None
+    water_mask_ready: bool = False
 
 
 def _measure_ground_shift_px(prev_frame: Frame, cur_frame: Frame) -> tuple[float, float]:
@@ -544,12 +546,15 @@ def _approach_shore_airwall(
     skip_zones: list[SkipZone],
     water_mask: Frame | None = None,
     segment_frame: Callable[[Frame], InlandSegResult | None] | None = None,
+    detect_fish_with_water: Callable[[Frame, Frame | None], list[FishShadow]] | None = None,
 ) -> _ShoreApproachResult:
     """Walk toward the fish/water until bumped against the shoreline air-wall, then reacquire the fish."""
     init_shore_dist = _measure_shore_distance_px((target.cx, target.cy), water_mask)
     if init_shore_dist is not None:
         if init_shore_dist <= SHORE_ALREADY_AT_EDGE_PX:
-            return _ShoreApproachResult(target, frame, (), 0, 0.0, 0.0, True)
+            return _ShoreApproachResult(
+                target, frame, (), 0, 0.0, 0.0, True, water_mask=water_mask, water_mask_ready=True,
+            )
     elif target.dist_to_player <= SHORE_APPROACH_CLOSE_FISH_PX:
         return _ShoreApproachResult(target, frame, (), 0, 0.0, 0.0, False)
 
@@ -580,16 +585,17 @@ def _approach_shore_airwall(
         exp_y += sdy
         if step_dist < SHORE_AIRWALL_STALL_PX:
             stall_streak += 1
+            hard_wall_after_step = moved_pulses >= 1 and step_dist < 5.0
             at_water_edge = False
-            if moved_pulses >= 1 and segment_frame is not None:
+            if not hard_wall_after_step and moved_pulses >= 1 and segment_frame is not None:
                 seg_now = segment_frame(cur_frame)
                 wm_now = seg_now.water_mask if (seg_now is not None and seg_now.water_px >= 2000) else None
                 cur_shore_dist = _measure_shore_distance_px((exp_x, exp_y), wm_now)
-                at_water_edge = cur_shore_dist is not None and cur_shore_dist <= SHORE_ALREADY_AT_EDGE_PX
+                at_water_edge = cur_shore_dist is not None and cur_shore_dist <= 130.0
             # Pulse 0 often spends most of its duration turning the character 90° from the white-line
-            # heading toward the pond; require a confirming stall (or confirmed water-edge contact after
+            # heading toward the pond; require a confirming stall (or hard stop / water-edge contact after
             # already stepping) so we don't falsely abort while still standing on the white line.
-            if stall_streak >= SHORE_AIRWALL_CONFIRM_STREAK or at_water_edge:
+            if stall_streak >= SHORE_AIRWALL_CONFIRM_STREAK or hard_wall_after_step or at_water_edge:
                 hit_airwall = True
                 break
             continue
@@ -615,8 +621,17 @@ def _approach_shore_airwall(
         wall_note = "已贴近水边空气墙" if hit_airwall else f"已向水边靠拢 {moved_pulses} 步"
         runtime.log(f"{wall_note}（累计位移 {int(round(math.hypot(cum_dx, cum_dy)))}px），准备瞄准抛竿。", detail=True)
 
+    post_water: Frame | None = None
+    post_water_ready = False
+    if segment_frame is not None and detect_fish_with_water is not None:
+        post_seg = segment_frame(prev_frame)
+        post_water = post_seg.water_mask if (post_seg is not None and post_seg.water_px >= 2000) else None
+        post_water_ready = True
+        raw_fishes = detect_fish_with_water(prev_frame, post_water)
+    else:
+        raw_fishes = detect_fish(prev_frame)
     fishes = filter_castable_inland_fishes(
-        detect_fish(prev_frame),
+        raw_fishes,
         target_quality=target_quality,
         skip_zones=skip_zones,
         now=task_time.monotonic(),
@@ -625,7 +640,17 @@ def _approach_shore_airwall(
     if matched is None and fishes:
         ready = [f for f in fishes if is_ready_to_cast_inland(f)]
         matched = ready[0] if ready else fishes[0]
-    return _ShoreApproachResult(matched, prev_frame, keys, moved_pulses, cum_dx, cum_dy, hit_airwall)
+    return _ShoreApproachResult(
+        matched,
+        prev_frame,
+        keys,
+        moved_pulses,
+        cum_dx,
+        cum_dy,
+        hit_airwall,
+        water_mask=post_water,
+        water_mask_ready=post_water_ready,
+    )
 
 
 def _return_to_white_line(
@@ -2595,6 +2620,7 @@ def _run_confirmed_school_session(
     cast_strategy_key: str = "",
     independent_tracker: CoastalAdaptiveTracker | None = None,
     make_aim_fish_detector: Callable[[], FishDetectorFn] | None = None,
+    detect_fish_strict_with_water: Callable[[Frame, Frame | None], list[FishShadow]] | None = None,
 ) -> tuple[Literal["continue", "stop", "stopped", "network_disconnected", "rod_equip_failed"], float]:
     """Approach shoreline air-wall, chain catches in the same pond, then step back onto the white line."""
     retrying_range = counters.range_retry is not None
@@ -2616,12 +2642,16 @@ def _run_confirmed_school_session(
                 skip_zones=skip_zones,
                 water_mask=water_mask,
                 segment_frame=segment_frame,
+                detect_fish_with_water=detect_fish_strict_with_water,
             )
         if runtime.stopped:
             counters.stop_reason = "手动停止"
             return ("stopped", next_skip_until)
-        post_seg = segment_frame(approach_res.frame)
-        post_water = post_seg.water_mask if (post_seg is not None and post_seg.water_px >= 2000) else None
+        if approach_res.water_mask_ready:
+            post_water = approach_res.water_mask
+        else:
+            post_seg = segment_frame(approach_res.frame)
+            post_water = post_seg.water_mask if (post_seg is not None and post_seg.water_px >= 2000) else None
         if approach_res.target is None or is_fish_separated_by_land_barrier(approach_res.target, post_water):
             with timed("approach"):
                 _return_to_white_line(runtime, adapter, approach_res, plan_line_fn=plan_frame, skip_zones=skip_zones)
@@ -2755,11 +2785,37 @@ def _run_confirmed_school_session(
             if is_ready_to_cast_inland(f, water_mask=after_water)
         ]
         if not nearby_ready:
-            break
+            # Post-catch splash/ripples can momentarily hide a neighboring fish shadow;
+            # check one quick stationary retry frame (~0.10s) reusing `after_water` before
+            # paying the ~5.4s round-trip penalty to walk back onto the white line.
+            runtime.sleep(0.10)
+            if runtime.stopped:
+                break
+            retry_cap = runtime.capture()
+            if retry_cap is None:
+                break
+            chain_frame_at = task_time.monotonic() if direct_first_move else None
+            nearby_ready = [
+                f
+                for f in filter_castable_inland_fishes(
+                    detect_fish_with_water(retry_cap, after_water),
+                    target_quality=target_quality,
+                    skip_zones=skip_zones,
+                    now=task_time.monotonic(),
+                )
+                if is_ready_to_cast_inland(f, water_mask=after_water)
+            ]
+            if not nearby_ready:
+                break
+        chain_confirm_detect = (
+            (lambda img: detect_fish_strict_with_water(img, after_water))
+            if (after_water is not None and detect_fish_strict_with_water is not None)
+            else detect_fish
+        )
         next_confirmed = _confirm_inland_fish(
             runtime,
             nearby_ready[0],
-            detect_fish,
+            chain_confirm_detect,
             target_quality=target_quality,
             skip_zones=skip_zones,
             chain_frame_at=chain_frame_at,
@@ -3417,6 +3473,9 @@ def run_inland_lake_fishing(
                             cast_strategy_key=cast_strategy.key,
                             independent_tracker=independent_tracker,
                             make_aim_fish_detector=make_aim_fish_detector,
+                            detect_fish_strict_with_water=lambda img, wm: _detect_fish_with_water(
+                                img, water_mask=wm, for_escape=False, allow_seg=False
+                            ),
                         )
                         if new_skip_until > skip_fish_until:
                             skip_fish_until = new_skip_until

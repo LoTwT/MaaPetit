@@ -4216,6 +4216,54 @@ class InlandPatrolOscillationRegressionTests(unittest.TestCase):
         self.assertEqual(recorded[1]["stop_reason"], "failed_unlabeled")
         self.assertEqual(recorded[2]["stop_reason"], "exception:RuntimeError")
 
+    def test_school_chaining_retries_transient_empty_frame_and_reuses_water_mask(self) -> None:
+        from ._fishing_fakes import FakeRuntime
+
+        fish = FishShadow(
+            cx=380, cy=330, area_px=900, peak_contrast=75, box=(350, 310, 60, 40),
+            dist_to_player=275, is_gold=False, source="ai_fish",
+        )
+        water = np.full((720, 1280), 255, dtype=np.uint8)
+        seg_res = InlandSegResult(np.zeros_like(water), water, 0, water.size)
+        seg_calls = 0
+
+        def _seg(_img: np.ndarray) -> InlandSegResult:
+            nonlocal seg_calls
+            seg_calls += 1
+            return seg_res
+
+        scan_seq = iter([[], [fish]])
+        strict_confirm_masks: list[object] = []
+
+        def _strict_detect(_img: np.ndarray, wm: object) -> list[FishShadow]:
+            strict_confirm_masks.append(wm)
+            return [fish]
+
+        runtime = FakeRuntime()
+        with (
+            patch.object(ilf, "MAX_CHAINED_SCHOOL_CATCHES", 2),
+            patch.object(ilf, "_fish_confirmed_target", return_value=ilf._FishAttemptOutcome("caught")) as cast,
+        ):
+            ilf._run_confirmed_school_session(
+                runtime, None, SimpleNamespace(restore_pitch_quick=lambda *_: None),
+                initial_target=fish, initial_frame=runtime.frames[0], water_mask=water, approach_shore=False,
+                segment_frame=_seg, plan_frame=None,
+                detect_fish=lambda _: self.fail("should reuse water_mask via detect_fish_strict_with_water"),
+                detect_fish_with_water=lambda _img, _wm: next(scan_seq, []),
+                detect_fish_strict_with_water=_strict_detect,
+                c_vision=None, f_vision=None, detector=None, fd_vision=None,
+                adaptive_tracker=None, stop_ctrl=SimpleNamespace(check=lambda _: None, timed_stop=lambda: None),
+                net_guard=None, tracker=None, harvest_counts=None, counters=ilf._SessionCounters(), skip_zones=[],
+                target_quality="all", verify_fish_before_release=True, predictive_lead=False, direct_first_move=True,
+                bite_timeout=20, reel_timeout=12, auto_eat=False, record_harvest=False,
+                footprints_vision=None, footprints_state=None,
+            )
+        # First post-catch frame was empty -> 0.10s retry found fish -> confirmed reusing water_mask -> 2 catches!
+        self.assertEqual(cast.call_count, 2)
+        self.assertEqual(seg_calls, 1)
+        self.assertEqual(len(strict_confirm_masks), 1)
+        self.assertIs(strict_confirm_masks[0], water)
+
 
 if __name__ == "__main__":
     unittest.main()
