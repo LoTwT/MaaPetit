@@ -3318,6 +3318,7 @@ class CoastalVision:
         *,
         hint_xy: tuple[int, int] | None = None,
         vertical_scale: float = 1.0,
+        prefer_red: bool = False,
     ) -> CastReticle | None:
         """Locate and classify the fishing cast reticle."""
         if vertical_scale != self._template_vertical_scale:
@@ -3325,9 +3326,152 @@ class CoastalVision:
         h, w = bgr.shape[:2]
         hud = _cast_hud_mask(h, w)
 
-        # Fast path A: when previous reticle position is known, only run HSV + highpass +
-        # scale-prioritized template match inside a local 360x280 crop (~5 ms vs ~225 ms!).
-        if self._bobber_templates and hint_xy is not None:
+        ret_ai = get_reticle_classifier()
+        min_red_px = (90 if ret_ai is not None else 120) * vertical_scale
+        min_red_fill = 0.032 if ret_ai is not None else 0.042
+        max_red_aspect = 1.68 if ret_ai is not None else 1.55
+
+        def _scan_red_mask(
+            red_mask: Frame,
+            *,
+            offset_x: int,
+            offset_y: int,
+            require_ai: bool = False,
+        ) -> tuple[CastReticle | None, bool]:
+            ch, cw = red_mask.shape[:2]
+            if int(cv2.countNonZero(red_mask)) < min_red_px:
+                return (None, False)
+            dil_r = cv2.dilate(red_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
+            num_r, _, stats_r, _ = cv2.connectedComponentsWithStats(dil_r)
+            had_oversized = False
+            for lbl in range(1, num_r):
+                x, y, bw, bh, _ = stats_r[lbl]
+                if bw > 130 or bh / vertical_scale > 115:
+                    had_oversized = True
+                    continue
+                if not (42 <= bw <= 130 and 32 <= bh / vertical_scale <= 115):
+                    continue
+                aspect = bw * vertical_scale / max(1, bh)
+                if not (0.85 <= aspect <= max_red_aspect):
+                    continue
+                sub = red_mask[y : y + bh, x : x + bw]
+                px = int(cv2.countNonZero(sub))
+                if px > 2200 * vertical_scale:
+                    had_oversized = True
+                    continue
+                fill_ratio = px / float(bw * bh)
+                if not (min_red_px <= px <= 2200 * vertical_scale and min_red_fill <= fill_ratio <= 0.34):
+                    continue
+                rcx = x + bw / 2.0
+                rcy = y + bh / 2.0
+                rx_e = bw * 0.40
+                ry_e = bh * 0.40
+                ring_hits = 0
+                mid_hits = 0
+                for c_th, s_th in zip(_RED_COS, _RED_SIN):
+                    px1 = int(round(rcx + rx_e * float(c_th)))
+                    py1 = int(round(rcy + ry_e * float(s_th)))
+                    if (
+                        0 <= px1 < cw
+                        and 0 <= py1 < ch
+                        and np.any(red_mask[max(0, py1 - 2) : py1 + 3, max(0, px1 - 2) : px1 + 3] > 0)
+                    ):
+                        ring_hits += 1
+                    px2 = int(round(rcx + rx_e * 0.52 * float(c_th)))
+                    py2 = int(round(rcy + ry_e * 0.52 * float(s_th)))
+                    if 0 <= px2 < cw and 0 <= py2 < ch and red_mask[py2, px2] > 0:
+                        mid_hits += 1
+                cx_i = int(round(rcx))
+                cy_i = int(round(rcy))
+                cy_pad = max(6, int(round(10 * vertical_scale)))
+                center_px = int(
+                    cv2.countNonZero(
+                        red_mask[
+                            max(0, cy_i - cy_pad) : min(ch, cy_i + cy_pad + 1),
+                            max(0, cx_i - 12) : min(cw, cx_i + 13),
+                        ]
+                    )
+                )
+                cx_full = int(round(rcx + offset_x))
+                cy_full = int(round(rcy + offset_y))
+                if ret_ai is not None:
+                    if ring_hits >= 11 and mid_hits <= 9 and center_px >= 6 * vertical_scale:
+                        cls = ret_ai.classify(bgr, cx_full, cy_full, vertical_scale=vertical_scale)
+                        if cls is not None:
+                            if cls.label == "red" and cls.confidence >= 0.70:
+                                return (
+                                    CastReticle(
+                                        state="red",
+                                        cx=cx_full,
+                                        cy=cy_full,
+                                        score=cls.confidence,
+                                        coverage=ring_hits / 36.0,
+                                        transitions=mid_hits,
+                                        inner_bright=px,
+                                    ),
+                                    had_oversized,
+                                )
+                            continue
+                if (not require_ai) and ring_hits >= 16 and mid_hits <= 6 and center_px >= 12 * vertical_scale:
+                    return (
+                        CastReticle(
+                            state="red",
+                            cx=cx_full,
+                            cy=cy_full,
+                            score=fill_ratio,
+                            coverage=ring_hits / 36.0,
+                            transitions=mid_hits,
+                            inner_bright=px,
+                        ),
+                        had_oversized,
+                    )
+            return (None, had_oversized)
+
+        def _detect_red_in_region(
+            reg_bgr: Frame,
+            reg_hsv: Frame,
+            reg_hud: Frame,
+            offset_x: int,
+            offset_y: int,
+        ) -> CastReticle | None:
+            red = (
+                ((reg_hsv[:, :, 0] <= 8) | (reg_hsv[:, :, 0] >= 172))
+                & (reg_hsv[:, :, 1] >= 120)
+                & (reg_hsv[:, :, 2] >= 150)
+            ).astype(np.uint8) * 255
+            red[reg_hud > 0] = 0
+            red_hit, had_oversized = _scan_red_mask(
+                red, offset_x=offset_x, offset_y=offset_y, require_ai=False
+            )
+            if red_hit is not None:
+                return red_hit
+            if had_oversized and ret_ai is not None:
+                b_ch = reg_bgr[:, :, 0].astype(np.int16)
+                g_ch = reg_bgr[:, :, 1].astype(np.int16)
+                r_ch = reg_bgr[:, :, 2].astype(np.int16)
+                red_prom = np.clip(r_ch - np.maximum(g_ch, b_ch), 0, 255).astype(np.uint8)
+                red_th = cv2.morphologyEx(
+                    red_prom,
+                    cv2.MORPH_TOPHAT,
+                    cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15)),
+                )
+                red_local = (
+                    (red_th >= 22)
+                    & ((reg_hsv[:, :, 0] <= 10) | (reg_hsv[:, :, 0] >= 170))
+                    & (reg_hsv[:, :, 1] >= 100)
+                    & (reg_hsv[:, :, 2] >= 130)
+                ).astype(np.uint8) * 255
+                red_local[reg_hud > 0] = 0
+                red_hit_local, _ = _scan_red_mask(
+                    red_local, offset_x=offset_x, offset_y=offset_y, require_ai=True
+                )
+                if red_hit_local is not None:
+                    return red_hit_local
+            return None
+
+        # Fast path A: when previous reticle position is known, check both white bobber and
+        # red land ring inside a local 360x280 crop before falling back to full-frame scans.
+        if not prefer_red and hint_xy is not None:
             hx, hy = int(hint_xy[0]), int(hint_xy[1])
             x0 = max(0, hx - 180)
             y0 = max(0, hy - 140)
@@ -3336,26 +3480,36 @@ class CoastalVision:
             if (x1 - x0) >= 80 and (y1 - y0) >= 80:
                 sub_bgr = bgr[y0:y1, x0:x1]
                 sub_hsv = cv2.cvtColor(sub_bgr, cv2.COLOR_BGR2HSV)
-                sub_hp = whiteness_highpass(sub_hsv)
-                sub_hp[hud[y0:y1, x0:x1] > 0] = 0
-                local_best = self._match_bobber_in_crop(
-                    sub_hp, x0, y0, fast_scale=self._last_bobber_scale
-                )
-                if local_best is not None and local_best[0] >= _BOBBER_MATCH_THRESHOLD:
-                    score, scale, cx, cy = local_best
-                    # Expand ring check ROI slightly if matched near local crop edge.
-                    if (cx - x0) >= 95 and (x1 - cx) >= 95 and (cy - y0) >= 95 and (y1 - cy) >= 95:
-                        hit_ret = self._classify_bobber_ring(sub_hsv, x0, y0, score, scale, cx, cy)
-                    else:
-                        rx0, ry0 = max(0, cx - 105), max(0, cy - 105)
-                        rx1, ry1 = min(w, cx + 105), min(h, cy + 105)
-                        ring_hsv = cv2.cvtColor(bgr[ry0:ry1, rx0:rx1], cv2.COLOR_BGR2HSV)
-                        hit_ret = self._classify_bobber_ring(ring_hsv, rx0, ry0, score, scale, cx, cy)
-                    hit_ret = self._refine_white_reticle(bgr, hit_ret, score, scale, cx, cy, vertical_scale)
-                    if hit_ret is not None:
-                        return hit_ret
+                sub_hud = hud[y0:y1, x0:x1]
+                if self._bobber_templates:
+                    sub_hp = whiteness_highpass(sub_hsv)
+                    sub_hp[sub_hud > 0] = 0
+                    local_best = self._match_bobber_in_crop(
+                        sub_hp, x0, y0, fast_scale=self._last_bobber_scale
+                    )
+                    if local_best is not None and local_best[0] >= _BOBBER_MATCH_THRESHOLD:
+                        score, scale, cx, cy = local_best
+                        # Expand ring check ROI slightly if matched near local crop edge.
+                        if (cx - x0) >= 95 and (x1 - cx) >= 95 and (cy - y0) >= 95 and (y1 - cy) >= 95:
+                            hit_ret = self._classify_bobber_ring(sub_hsv, x0, y0, score, scale, cx, cy)
+                        else:
+                            rx0, ry0 = max(0, cx - 105), max(0, cy - 105)
+                            rx1, ry1 = min(w, cx + 105), min(h, cy + 105)
+                            ring_hsv = cv2.cvtColor(bgr[ry0:ry1, rx0:rx1], cv2.COLOR_BGR2HSV)
+                            hit_ret = self._classify_bobber_ring(ring_hsv, rx0, ry0, score, scale, cx, cy)
+                        hit_ret = self._refine_white_reticle(bgr, hit_ret, score, scale, cx, cy, vertical_scale)
+                        if hit_ret is not None:
+                            return hit_ret
+                local_red = _detect_red_in_region(sub_bgr, sub_hsv, sub_hud, x0, y0)
+                if local_red is not None:
+                    return local_red
 
         hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+
+        if prefer_red:
+            red_first = _detect_red_in_region(bgr, hsv, hud, 0, 0)
+            if red_first is not None:
+                return red_first
 
         # 1. Full-frame 0.5x coarse-to-fine bobber match + elliptical ring continuity check.
         if self._bobber_templates:
@@ -3404,133 +3558,11 @@ class CoastalVision:
                 if hit_ret is not None:
                     return hit_ret
 
+        if prefer_red:
+            return None
+
         # 2. Hollow red invalid cast indicator on dry land (rejects solid red lanterns/props).
-        ret_ai = get_reticle_classifier()
-        min_red_px = (90 if ret_ai is not None else 120) * vertical_scale
-        min_red_fill = 0.032 if ret_ai is not None else 0.042
-        max_red_aspect = 1.68 if ret_ai is not None else 1.55
-
-        def _scan_red_mask(red_mask: Frame, *, require_ai: bool = False) -> tuple[CastReticle | None, bool]:
-            if int(cv2.countNonZero(red_mask)) < min_red_px:
-                return (None, False)
-            dil_r = cv2.dilate(red_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
-            num_r, _, stats_r, _ = cv2.connectedComponentsWithStats(dil_r)
-            had_oversized = False
-            for lbl in range(1, num_r):
-                x, y, bw, bh, _ = stats_r[lbl]
-                if bw > 130 or bh / vertical_scale > 115:
-                    had_oversized = True
-                    continue
-                if not (42 <= bw <= 130 and 32 <= bh / vertical_scale <= 115):
-                    continue
-                aspect = bw * vertical_scale / max(1, bh)
-                if not (0.85 <= aspect <= max_red_aspect):
-                    continue
-                sub = red_mask[y : y + bh, x : x + bw]
-                px = int(cv2.countNonZero(sub))
-                if px > 2200 * vertical_scale:
-                    had_oversized = True
-                    continue
-                fill_ratio = px / float(bw * bh)
-                if not (min_red_px <= px <= 2200 * vertical_scale and min_red_fill <= fill_ratio <= 0.34):
-                    continue
-                rcx = x + bw / 2.0
-                rcy = y + bh / 2.0
-                rx_e = bw * 0.40
-                ry_e = bh * 0.40
-                ring_hits = 0
-                mid_hits = 0
-                for c_th, s_th in zip(_RED_COS, _RED_SIN):
-                    px1 = int(round(rcx + rx_e * float(c_th)))
-                    py1 = int(round(rcy + ry_e * float(s_th)))
-                    if (
-                        0 <= px1 < w
-                        and 0 <= py1 < h
-                        and np.any(red_mask[max(0, py1 - 2) : py1 + 3, max(0, px1 - 2) : px1 + 3] > 0)
-                    ):
-                        ring_hits += 1
-                    px2 = int(round(rcx + rx_e * 0.52 * float(c_th)))
-                    py2 = int(round(rcy + ry_e * 0.52 * float(s_th)))
-                    if 0 <= px2 < w and 0 <= py2 < h and red_mask[py2, px2] > 0:
-                        mid_hits += 1
-                cx_i = int(round(rcx))
-                cy_i = int(round(rcy))
-                cy_pad = max(6, int(round(10 * vertical_scale)))
-                center_px = int(
-                    cv2.countNonZero(
-                        red_mask[
-                            max(0, cy_i - cy_pad) : min(h, cy_i + cy_pad + 1),
-                            max(0, cx_i - 12) : min(w, cx_i + 13),
-                        ]
-                    )
-                )
-                if ret_ai is not None:
-                    if ring_hits >= 11 and mid_hits <= 9 and center_px >= 6 * vertical_scale:
-                        cls = ret_ai.classify(bgr, cx_i, cy_i, vertical_scale=vertical_scale)
-                        if cls is not None:
-                            if cls.label == "red" and cls.confidence >= 0.70:
-                                return (
-                                    CastReticle(
-                                        state="red",
-                                        cx=cx_i,
-                                        cy=cy_i,
-                                        score=cls.confidence,
-                                        coverage=ring_hits / 36.0,
-                                        transitions=mid_hits,
-                                        inner_bright=px,
-                                    ),
-                                    had_oversized,
-                                )
-                            continue
-                if (not require_ai) and ring_hits >= 16 and mid_hits <= 6 and center_px >= 12 * vertical_scale:
-                    return (
-                        CastReticle(
-                            state="red",
-                            cx=cx_i,
-                            cy=cy_i,
-                            score=fill_ratio,
-                            coverage=ring_hits / 36.0,
-                            transitions=mid_hits,
-                            inner_bright=px,
-                        ),
-                        had_oversized,
-                    )
-            return (None, had_oversized)
-
-        red = (
-            ((hsv[:, :, 0] <= 8) | (hsv[:, :, 0] >= 172))
-            & (hsv[:, :, 1] >= 120)
-            & (hsv[:, :, 2] >= 150)
-        ).astype(np.uint8) * 255
-        red[hud > 0] = 0
-        red_hit, had_oversized = _scan_red_mask(red, require_ai=False)
-        if red_hit is not None:
-            return red_hit
-
-        # Sunset/warm-sand fallback: when large warm orange-red sand merges with the thin crimson
-        # reticle into an oversized connected component, isolate locally prominent thin red strokes
-        # via morphological top-hat and require AI confirmation to prevent false positives.
-        if had_oversized and ret_ai is not None:
-            b_ch = bgr[:, :, 0].astype(np.int16)
-            g_ch = bgr[:, :, 1].astype(np.int16)
-            r_ch = bgr[:, :, 2].astype(np.int16)
-            red_prom = np.clip(r_ch - np.maximum(g_ch, b_ch), 0, 255).astype(np.uint8)
-            red_th = cv2.morphologyEx(
-                red_prom,
-                cv2.MORPH_TOPHAT,
-                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15)),
-            )
-            red_local = (
-                (red_th >= 22)
-                & ((hsv[:, :, 0] <= 10) | (hsv[:, :, 0] >= 170))
-                & (hsv[:, :, 1] >= 100)
-                & (hsv[:, :, 2] >= 130)
-            ).astype(np.uint8) * 255
-            red_local[hud > 0] = 0
-            red_hit_local, _ = _scan_red_mask(red_local, require_ai=True)
-            if red_hit_local is not None:
-                return red_hit_local
-        return None
+        return _detect_red_in_region(bgr, hsv, hud, 0, 0)
 
 
 def detect_runtime_reticle(
@@ -3539,8 +3571,13 @@ def detect_runtime_reticle(
     frame: Frame,
     *,
     hint_xy: tuple[int, int] | None = None,
+    prefer_red: bool = False,
 ) -> CastReticle | None:
     scale = runtime.capture_vertical_scale
+    if prefer_red and isinstance(coastal, CoastalVision):
+        return coastal.detect_cast_reticle(
+            frame, hint_xy=hint_xy, vertical_scale=scale, prefer_red=True
+        )
     return coastal.detect_cast_reticle(frame, hint_xy=hint_xy, vertical_scale=scale)
 
 
@@ -3798,6 +3835,9 @@ class _ReticleServo:
         def learn(axis: int, sent: int, delta: int, gain: float) -> float | None:
             if abs(sent) < 40 or (self.flick and (abs(sent) < 60 or ret.state == "red")):
                 return None
+            if self.flick and direct and axis == 1 and abs(sent) < 200:
+                self._gain_candidate.pop(axis, None)
+                return None
             if abs(delta) < (12 if self.flick else 6):
                 # A substantial command with no travel may have hit the cast limit.
                 # Unlike a tiny adjustment, it invalidates the earlier estimate.
@@ -3815,13 +3855,13 @@ class _ReticleServo:
                 if not self.flick or abs(delta) < 20:
                     return None
                 if direct:
-                    if 0.5 * gain <= observed <= 2 * gain:
+                    if 0.5 * gain <= observed <= 3.0 * gain:
                         self._gain_candidate[axis] = (sent, observed)
                     return None
                 if candidate is not None:
                     first_sent, first_gain = candidate
                     same_direction = first_sent * sent > 0
-                    if same_direction == (first_gain > gain) and abs(first_gain - observed) <= first_gain * 0.10:
+                    if same_direction == (first_gain > gain) and abs(first_gain - observed) <= first_gain * 0.25:
                         self._tracker.clear_correction_gain(axis)
                         weight = 0.8 if first_gain > gain else 0.95
                         return gain + weight * (min(first_gain, observed) - gain)
@@ -3833,9 +3873,16 @@ class _ReticleServo:
                     confirmed = self._tracker.confirm_correction_gain(axis, normalized)
                     if confirmed is not None:
                         # High ratios near the cast boundary can be transient. Once
-                        # calibrated, don't let two clipped steps replace a good gain.
-                        weight = 0.25 if self._tracker.axis_calibrated(axis) else 0.8
-                        return gain + weight * (confirmed / scale - gain)
+                        # calibrated, keep moderate shifts conservative while letting
+                        # large confirmed drifts converge faster.
+                        target_gain = confirmed / scale
+                        if not self._tracker.axis_calibrated(axis):
+                            weight = 0.8
+                        elif target_gain > gain * 1.35 or target_gain < gain * 0.74:
+                            weight = 0.45
+                        else:
+                            weight = 0.25
+                        return gain + weight * (target_gain - gain)
                 return None
             if self.flick and direct and abs(sent) < 120:
                 return None
@@ -3987,17 +4034,17 @@ class _ReticleServo:
         # brake into fine micro-steps as the reticle nears the fish so it settles near
         # center instead of overshooting past the fish onto the seaward side.
         if dist > 150.0:
-            scale_boost = 0.92 if ret.state == "red" else 0.85
+            scale_boost = 0.92 if ret.state == "red" else (0.88 if (self.flick and self.calibrated) else 0.85)
             max_dx = 460 if ret.state == "red" else 320
             max_dy = 250 if ret.state == "red" else 210
             px_dx = 115.0 if ret.state == "red" else 80.0
-            px_dy = 62.5 if ret.state == "red" else 52.5
+            px_dy = 62.5 if ret.state == "red" else (72.0 if (self.flick and self.calibrated) else 52.5)
         elif dist > 75.0:
-            scale_boost = 0.68
+            scale_boost = 0.78 if (self.flick and self.calibrated) else 0.68
             max_dx = 260
             max_dy = 180
             px_dx = 65.0
-            px_dy = 45.0
+            px_dy = 58.0 if (self.flick and self.calibrated) else 45.0
         else:
             scale_boost = 0.85 if center else 0.55
             max_dx = 160
@@ -4465,6 +4512,8 @@ def _execute_cancel_pull(
     verify_fish_before_release: bool,
     quality_policy: str,
     track_coastal_target: bool,
+    fast_red_release: bool = False,
+    scaled_cancel_pull: bool = False,
 ) -> _ReleasePlan:
     """Drag reticle onto dry land (`red`) before release, allowing safe opportunistic hits."""
     reason = exit_state.reason
@@ -4508,17 +4557,45 @@ def _execute_cancel_pull(
             clear_source = True
         return (True, clear_source)
 
-    if exit_state.abort_triggered and evidence.last_ret is not None and evidence.last_ret.state == "red":
+    if (exit_state.abort_triggered or fast_red_release) and evidence.last_ret is not None and evidence.last_ret.state == "red":
         return _ReleaseCancelled(reason=reason, on_red=True, target=target)
 
     # Drag reticle onto dry land (`red`) before release so unreachable casts cancel cleanly.
     # Pull both shoreward and back toward the player's feet so curved beaches & wading
     # positions reach dry land reliably within max cast radius.
     if cancel_direction == "down":
-        for cancel_dx, cancel_dy in [(0, 240)] * 5:
+        pull_dy = (
+            max(240, min(1400, int(round(130.0 * servo.gain_y))))
+            if scaled_cancel_pull
+            else 240
+        )
+        pull_dx_mag = max(260, min(1400, int(round(140.0 * servo.gain_x))))
+        ref_x = (
+            float(evidence.last_ret.cx)
+            if evidence.last_ret is not None
+            else (float(target.x) if target is not None else 640.0)
+        )
+        near_side = -1 if ref_x < 640.0 else 1
+        attempts = 6 if scaled_cancel_pull else 5
+        for attempt in range(attempts):
             if runtime.stopped:
                 return _ReleaseStopped(frame=evidence.last_frame)
-            move_fn(runtime.controller, cancel_dx, cancel_dy, humanize=False)
+            if scaled_cancel_pull and attempt == 3:
+                step_dx, step_dy = near_side * pull_dx_mag, pull_dy
+            elif scaled_cancel_pull and attempt == 4:
+                step_dx, step_dy = -near_side * pull_dx_mag, pull_dy
+            else:
+                step_dx, step_dy = 0, pull_dy
+            chunks = _split_reticle_move(
+                step_dx,
+                step_dy,
+                max_dx_chunk=460 if scaled_cancel_pull else None,
+                max_dy_chunk=260,
+            )
+            for idx, (cdx, cdy) in enumerate(chunks):
+                if idx and scaled_cancel_pull:
+                    runtime.sleep(_CAST_CHUNK_GAP_S)
+                move_fn(runtime.controller, cdx, cdy, humanize=False)
             runtime.sleep(0.07)
             chk = runtime.capture()
             evidence.last_frame = chk
@@ -4545,6 +4622,13 @@ def _execute_cancel_pull(
     land_dir = 1 if ocean_side == "left" else -1
     # Choose mirrored points well onto dry sand while staying clear of the tool and chat HUD.
     land_tx = 640 + land_dir * 340
+    max_dx = max(480, min(2200, int(round(260.0 * servo.gain_x)))) if scaled_cancel_pull else 480
+    max_dy = max(260, min(1400, int(round(150.0 * servo.gain_y)))) if scaled_cancel_pull else 260
+    small_dy = max(150, min(1000, int(round(80.0 * servo.gain_y)))) if scaled_cancel_pull else 150
+    blind_dx = land_dir * (
+        max(260, min(1400, int(round(120.0 * servo.gain_x)))) if scaled_cancel_pull else 260
+    )
+    blind_dy = max(180, min(1000, int(round(90.0 * servo.gain_y)))) if scaled_cancel_pull else 180
     r_hint = evidence.last_ret
     for attempt in range(7):
         land_ty = 570 if attempt < 4 else 630
@@ -4553,14 +4637,22 @@ def _execute_cancel_pull(
         if r_hint is not None:
             ex_l = land_tx - r_hint.cx
             ey_l = land_ty - r_hint.cy
-            drag_dx = int(max(-480, min(480, round(ex_l * servo.gain_x))))
-            drag_dy = int(max(-260, min(260, round(ey_l * servo.gain_y))))
+            drag_dx = int(max(-max_dx, min(max_dx, round(ex_l * servo.gain_x))))
+            drag_dy = int(max(-max_dy, min(max_dy, round(ey_l * servo.gain_y))))
             if abs(drag_dx) < 35 and abs(drag_dy) < 35:
                 # The near waypoint was still wet. Continue downward in the same lane.
-                drag_dx, drag_dy = 0, 150
+                drag_dx, drag_dy = 0, small_dy
         else:
-            drag_dx, drag_dy = land_dir * 260, 180
-        for cdx, cdy in _split_reticle_move(drag_dx, drag_dy, max_dy_chunk=260):
+            drag_dx, drag_dy = blind_dx, blind_dy
+        chunks = _split_reticle_move(
+            drag_dx,
+            drag_dy,
+            max_dx_chunk=460 if scaled_cancel_pull else None,
+            max_dy_chunk=260,
+        )
+        for idx, (cdx, cdy) in enumerate(chunks):
+            if idx and scaled_cancel_pull:
+                runtime.sleep(_CAST_CHUNK_GAP_S)
             move_fn(runtime.controller, cdx, cdy, humanize=False)
         runtime.sleep(0.065)
         chk = runtime.capture()
@@ -4636,6 +4728,7 @@ def _confirm_verified_hit(
     abort_check: Callable[[Frame, CastReticle | None], str | None] | None,
     move_fn: Callable[..., object],
     monotonic_fn: Callable[[], float],
+    center_min_offset: float = _COASTAL_CAST_CENTER_MIN_OFFSET,
 ) -> _VerifiedHitOutcome:
     """Recheck a coastal solid-ring lock before release, nudging once if off-center."""
     cur_target = _phase_target(phase)
@@ -4681,7 +4774,7 @@ def _confirm_verified_hit(
             edge_dist = math.hypot(edge_x, edge_y)
             if (
                 center_nudges_done == 0
-                and edge_dist >= _COASTAL_CAST_CENTER_MIN_OFFSET
+                and edge_dist >= center_min_offset
                 and monotonic_fn() + _COASTAL_CAST_CENTER_RECHECK_HEADROOM_S < aim_deadline
             ):
                 step = min(_COASTAL_CAST_CENTER_STEP_FRACTION, _COASTAL_CAST_CENTER_MAX_STEP / edge_dist)
@@ -4952,6 +5045,12 @@ def aim_and_cast_reticle(
     cached_ocean: Frame | None = None
     missing_ret_streak = 0
     center_nudges_done = 0
+    red_stuck_streak = 0
+    last_red_gap: float | None = None
+    last_red_target_xy: tuple[float, float] | None = None
+    last_flick_delta: tuple[int, int] | None = None
+    post_flick_pullback_used = False
+    ret_fresh_after_move = False
 
     def _detect_reticle(img: Frame, hint: tuple[int, int] | None = None) -> CastReticle | None:
         return detect_runtime_reticle(coastal, runtime, img, hint_xy=hint)
@@ -4980,7 +5079,12 @@ def aim_and_cast_reticle(
     plan: _ReleasePlan
     set_left_hold(adapter, True, allow_background=False)
     try:
-        runtime.sleep(max(0.18, min(0.25, fallback_hold_s)))
+        initial_hold_s = (
+            max(0.18, min(0.20, fallback_hold_s))
+            if trace_approach
+            else max(0.18, min(0.25, fallback_hold_s))
+        )
+        runtime.sleep(initial_hold_s)
         aim_started_at = task_time.monotonic()
         aim_deadline = aim_started_at + timeout_s
         loop_exit: _LoopExit | None = None
@@ -4994,6 +5098,7 @@ def aim_and_cast_reticle(
 
             ret = _detect_reticle(frame, None if missing_ret_streak > 0 or retry_pixels is not None else servo.predict_hint())
             evidence.last_ret = ret
+            ret_fresh_after_move = ret is not None
             if abort_check is not None:
                 abort_reason = abort_check(frame, ret)
                 if abort_reason:
@@ -5005,7 +5110,14 @@ def aim_and_cast_reticle(
                     break
             if ret is None:
                 missing_ret_streak += 1
-                max_missing = 7 if unhide_upward_on_miss else 6
+                red_stuck_streak = 0
+                last_red_gap = None
+                last_red_target_xy = None
+                max_missing = (
+                    4
+                    if (trace_approach and (settling or post_flick_pullback_used))
+                    else (7 if unhide_upward_on_miss else 6)
+                )
                 if debug_hud.is_active():
                     debug_hud.update_fishing(
                         phase="aiming",
@@ -5025,12 +5137,30 @@ def aim_and_cast_reticle(
                     if runtime.find_text(NO_STAMINA_KEYWORDS, roi=CENTER_TOAST_ROI, frame=frame, ignore_case=True) is not None:
                         loop_exit = _ExitStaminaExhausted(frame=frame)
                         break
+                # After a large flick, a reticle clipped near the screen edge can disappear on
+                # the first settle frame; pull back (bounded) once to bring it back into view.
+                if trace_approach and settling and missing_ret_streak == 2 and last_flick_delta is not None:
+                    pb_dx = max(-460, min(460, -last_flick_delta[0] // 2))
+                    pb_dy = max(-260, min(260, -last_flick_delta[1] // 2))
+                    last_flick_delta = None
+                    if pb_dx != 0 or pb_dy != 0:
+                        runtime.log(f"首段大幅移动后准星短暂丢失，限幅回拉 ({pb_dx},{pb_dy}) 尝试找回。", detail=True)
+                        servo.clear_history()
+                        settling = False
+                        post_flick_pullback_used = True
+                        if trial is not None:
+                            trial.rejected = "首段丢失回拉"
+                        relative_camera(runtime.controller, pb_dx, pb_dy, humanize=False)
+                        ret_fresh_after_move = False
+                        runtime.sleep(0.08)
+                        continue
                 # On sunken inland ponds, the initial reticle can spawn tucked beneath the overhanging
                 # grass cliff lip at the bottom edge of the pond; nudging the reticle upward reveals it.
-                if unhide_upward_on_miss and not settling and missing_ret_streak in (2, 3, 4):
+                if unhide_upward_on_miss and not settling and not post_flick_pullback_used and missing_ret_streak in (2, 3, 4):
                     if missing_ret_streak == 2:
                         runtime.log("未识别到抛竿落点，疑似被岸边草地遮挡，尝试上移落点显露。", detail=True)
                     relative_camera(runtime.controller, 0, -240, humanize=False)
+                    ret_fresh_after_move = False
                     runtime.sleep(0.09)
                     continue
                 if missing_ret_streak >= max_missing:
@@ -5045,6 +5175,7 @@ def aim_and_cast_reticle(
                 continue
 
             missing_ret_streak = 0
+            post_flick_pullback_used = False
             cur_target = _phase_target(phase)
             if debug_hud.is_active():
                 debug_hud.update_fishing(
@@ -5113,7 +5244,16 @@ def aim_and_cast_reticle(
                     prior_gap = math.hypot(previous.cx - cur_target.x, previous.cy - cur_target.y)
                     if gap - prior_gap >= 24.0:
                         trial.rejected = "首段明显回弹"
-                observe = ret.state != "hit" and (previous is None or moving or duplicate)
+                # After the 2nd sample, if the reticle is still far (>50px) and only
+                # trailing slightly (<=18px), proceed immediately to closed-loop correction
+                # instead of paying a 3rd settle frame (~167ms) that almost never turns solid.
+                fast_exit_far = (
+                    settle_count >= 2
+                    and not duplicate
+                    and gap > _CAST_DIRECT_NEAR_PX
+                    and drift <= 18.0
+                )
+                observe = ret.state != "hit" and (previous is None or duplicate or (moving and not fast_exit_far))
                 status = "重复画面" if duplicate else "继续观察" if observe else "结束观察"
                 runtime.log(
                     f"首段复测：落点 {ret.state} ({ret.cx},{ret.cy})，距目标 {gap:.0f}px，"
@@ -5129,11 +5269,10 @@ def aim_and_cast_reticle(
                     near_or_moving = gap <= _CAST_DIRECT_NEAR_PX or moving
                     runtime.sleep(_CAST_AIM_STEP_SETTLE_S if near_or_moving else _CAST_DIRECT_SAMPLE_GAP_S)
                     continue
+                overshot = ret.state != "hit" and servo.crossed_target(ret, cur_target)
                 if moving or duplicate:
                     servo.clear_history()
-                active_tracker.record_flick_result(
-                    overshot=ret.state != "hit" and servo.crossed_target(ret, cur_target),
-                )
+                active_tracker.record_flick_result(overshot=overshot)
 
             # Calibrate before processing a solid lock, including single-step hits.
             before_gain = (servo.gain_x, servo.gain_y)
@@ -5155,6 +5294,34 @@ def aim_and_cast_reticle(
                     detail=True,
                 )
             settling = False
+            last_flick_delta = None
+
+            if trace_approach and ret.state == "red" and cur_target is not None:
+                red_gap = math.hypot(cur_target.x - ret.cx, cur_target.y - ret.cy)
+                target_switched = (
+                    last_red_target_xy is not None
+                    and math.hypot(cur_target.x - last_red_target_xy[0], cur_target.y - last_red_target_xy[1]) > 40.0
+                )
+                if last_red_gap is None or target_switched:
+                    red_stuck_streak = 0
+                elif (last_red_gap - red_gap) < 18.0:
+                    red_stuck_streak += 1
+                else:
+                    red_stuck_streak = 0
+                last_red_gap = red_gap
+                last_red_target_xy = (cur_target.x, cur_target.y)
+                if red_stuck_streak >= 5:
+                    runtime.log("落点持续停留在不可抛红区且未接近目标，提前放弃本次瞄准。", detail=True)
+                    loop_exit = _ExitNeedCancelPull(
+                        reason="out_of_range",
+                        abort_triggered=False,
+                        target=cur_target,
+                    )
+                    break
+            else:
+                red_stuck_streak = 0
+                last_red_gap = None
+                last_red_target_xy = None
 
             # Gate incidental gold-target hits before the final release check. Ordinary casts
             # must not be gated against pre-aim coordinates: holding LMB shifts the camera
@@ -5188,6 +5355,7 @@ def aim_and_cast_reticle(
                     abort_check=abort_check,
                     move_fn=relative_camera,
                     monotonic_fn=task_time.monotonic,
+                    center_min_offset=38.0 if trace_approach else _COASTAL_CAST_CENTER_MIN_OFFSET,
                 )
                 if not isinstance(recheck_res, _RecheckContinue):
                     loop_exit = recheck_res
@@ -5196,6 +5364,7 @@ def aim_and_cast_reticle(
                 now_t = recheck_res.now_t
                 if recheck_res.center_nudge_used:
                     center_nudges_done += 1
+                    ret_fresh_after_move = False
                     if trial is not None:
                         trial.motion(direct=False, probing=False, retry=False)
                     if trace_approach:
@@ -5306,9 +5475,11 @@ def aim_and_cast_reticle(
                 runtime.controller, ret, move_delta[0], move_delta[1], move_fn=relative_camera,
                 between_chunks=(lambda: runtime.sleep(_CAST_CHUNK_GAP_S)) if need_chunk_gap else None,
             )
+            ret_fresh_after_move = False
             if trace_approach:
                 response = _CastResponse(task_time.monotonic() + _CAST_RESPONSE_TIMEOUT_S, near=near_correction)
             settling = step_outcome.direct
+            last_flick_delta = move_delta if step_outcome.direct else None
             runtime.sleep(_CAST_DIRECT_SETTLE_S if settling else _CAST_AIM_STEP_SETTLE_S)
 
         if loop_exit is None:
@@ -5342,13 +5513,17 @@ def aim_and_cast_reticle(
                 runtime=runtime,
                 servo=servo,
                 evidence=evidence,
-                detect_reticle=_detect_reticle,
+                detect_reticle=lambda img, hint: detect_runtime_reticle(
+                    coastal, runtime, img, hint_xy=hint, prefer_red=True
+                ),
                 move_fn=relative_camera,
                 ocean_side=ocean_side,
                 cancel_direction=cancel_direction,
                 verify_fish_before_release=verify_fish_before_release,
                 quality_policy=quality_policy,
                 track_coastal_target=track_coastal_target,
+                fast_red_release=trace_approach and ret_fresh_after_move,
+                scaled_cancel_pull=trace_approach,
             )
     finally:
         set_left_hold(adapter, False, allow_background=False)
