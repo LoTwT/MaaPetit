@@ -76,21 +76,43 @@ class FlickCalibrationTests(unittest.TestCase):
 
     def test_noisy_hits_do_not_update_stable_gain(self):
         tracker = cv.CoastalAdaptiveTracker()
-        for case in ('retry', 'probe', 'long', 'fallback'):
+        for case in ('retry', 'probe', 'long'):
             tracker.begin_flick(self.rt, 'pond')
             trial = tracker._flick_trial
             assert trial is not None
-            if case == 'fallback':
-                tracker.record_flick_result(overshot=True)
-                tracker.record_flick_result(overshot=True)
-                self.assertFalse(tracker.allow_flick())
-            else:
-                for _ in range(4 if case == 'long' else 1):
-                    trial.motion(direct=False, probing=case == 'probe', retry=case == 'retry')
+            for _ in range(4 if case == 'long' else 1):
+                trial.motion(direct=False, probing=case == 'probe', retry=case == 'retry')
             tracker.record_reticle_gain(9.13, 4.69)
             tracker.finish_flick(self.rt, self.hit)
             self.assertIsNone(tracker.reticle_gain)
         self.assertFalse(self.root.joinpath('config').exists())
+
+    def test_overshoot_fallback_soft_downgrades_and_learns_clean_recovery(self):
+        tracker = cv.CoastalAdaptiveTracker()
+        for _ in range(2):
+            tracker.begin_flick(self.rt, 'pond')
+            tracker.record_reticle_gain(8.0, 8.0)
+            tracker.finish_flick(self.rt, self.hit)
+        self.assertEqual(tracker.direct_confidence(200, 200), 2)
+
+        tracker.begin_flick(self.rt, 'pond')
+        trial = tracker._flick_trial
+        assert trial is not None
+        tracker.record_flick_result(overshot=True)
+        tracker.record_flick_result(overshot=True)
+        self.assertFalse(tracker.allow_flick())
+        # Confidence steps down from 2 -> 1 instead of wiping all learned evidence.
+        self.assertEqual(tracker.direct_confidence(200, 200), 1)
+        self.assertEqual(tracker.reticle_gain, (8.0, 8.0))
+        # A clean segmented recovery cast (up to 6 steps) can correct the overly high gain.
+        for _ in range(5):
+            trial.motion(direct=False, probing=False, retry=False)
+        tracker.record_reticle_gain(6.0, 6.0)
+        tracker.finish_flick(self.rt, self.hit)
+        assert tracker.reticle_gain is not None
+        self.assertLess(tracker.reticle_gain[0], 8.0)
+        self.assertLess(tracker.reticle_gain[1], 8.0)
+        self.assertEqual(FlickCalibration(('pond', 1920, 1200)).load(), tracker.reticle_gain)
 
     def test_outlier_bounded_and_median_keeps_stable_gain(self):
         tracker = cv.CoastalAdaptiveTracker()

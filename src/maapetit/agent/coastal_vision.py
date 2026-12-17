@@ -589,8 +589,11 @@ class CoastalAdaptiveTracker:
         self._correction_gain.clear()
         if self._flick_trial is not None:
             self._flick_trial.previous_candidates.clear()
-            self._flick_trial.rejected = "过冲回退"
-        self._reticle_samples = (0, 0)
+            self._flick_trial.recovery = True
+        sx, sy = self._reticle_samples
+        self._reticle_samples = (min(1, sx), min(1, sy))
+        if self._reticle_gain is not None:
+            self._gain_history = GainHistory((self._reticle_gain.x, self._reticle_gain.y))
         return False
 
     @property
@@ -3972,7 +3975,11 @@ class _ReticleServo:
         if motion_sample is None:
             return False
         sent_dx, sent_dy, drx, dry = motion_sample
-        return math.hypot(sent_dx, sent_dy) >= 90.0 and math.hypot(drx, dry) < 6.0
+        expected = math.hypot(
+            sent_dx / max(self.gain_x, 0.1),
+            sent_dy / max(self.gain_y, 0.1),
+        )
+        return expected >= 20.0 and math.hypot(drx, dry) < 6.0
 
     def has_motion_sample(self, ret: CastReticle) -> bool:
         return self._history.motion_sample(ret) is not None
@@ -3986,9 +3993,12 @@ class _ReticleServo:
         *,
         move_fn: Callable[..., object],
     ) -> None:
+        self._history.clear()
         self._sample_consumed = False
+        if move_fn(controller, dx, dy, humanize=False) is False:
+            self._gain_candidate.clear()
+            return
         self._history.record(ret, (dx, dy))
-        move_fn(controller, dx, dy, humanize=False)
 
     def send_split(
         self,
@@ -4797,7 +4807,7 @@ def _confirm_verified_hit(
                 dx = round(edge_x * step * servo.gain_x)
                 dy = round(edge_y * step * servo.gain_y)
                 next_phase = _ApproachTarget(target=_TrackedFish.from_live(nearby, monotonic_fn()))
-                servo.send_single(runtime.controller, recheck_ret, dx, dy, move_fn=move_fn)
+                servo.send_split(runtime.controller, recheck_ret, dx, dy, move_fn=move_fn)
                 runtime.log(
                     f"抛竿前收心：鱼影偏离落点中心 {edge_dist:.0f}px，微调一次后重新确认。",
                     detail=True,

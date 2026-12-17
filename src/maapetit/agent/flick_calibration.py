@@ -26,6 +26,7 @@ class FlickTrial:
     values: list[float | None] = field(default_factory=lambda: [None, None])
     corrections: int = 0
     rejected: str = ""
+    recovery: bool = False
 
     def motion(self, *, direct: bool, probing: bool, retry: bool) -> None:
         if not direct:
@@ -34,7 +35,7 @@ class FlickTrial:
             self.rejected = "限幅重试"
         elif probing:
             self.rejected = "微扫探测"
-        elif self.corrections > 3 and not self.rejected:
+        elif self.corrections > (6 if self.recovery else 3) and not self.rejected:
             self.rejected = "多次纠偏"
 
 
