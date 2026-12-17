@@ -76,21 +76,60 @@ class FlickCalibrationTests(unittest.TestCase):
 
     def test_noisy_hits_do_not_update_stable_gain(self):
         tracker = cv.CoastalAdaptiveTracker()
-        for case in ('retry', 'probe', 'long', 'fallback'):
+        for case in ('retry', 'probe', 'long'):
             tracker.begin_flick(self.rt, 'pond')
             trial = tracker._flick_trial
             assert trial is not None
-            if case == 'fallback':
-                tracker.record_flick_result(overshot=True)
-                tracker.record_flick_result(overshot=True)
-                self.assertFalse(tracker.allow_flick())
-            else:
-                for _ in range(4 if case == 'long' else 1):
-                    trial.motion(direct=False, probing=case == 'probe', retry=case == 'retry')
+            for _ in range(4 if case == 'long' else 1):
+                trial.motion(direct=False, probing=case == 'probe', retry=case == 'retry')
             tracker.record_reticle_gain(9.13, 4.69)
             tracker.finish_flick(self.rt, self.hit)
             self.assertIsNone(tracker.reticle_gain)
         self.assertFalse(self.root.joinpath('config').exists())
+
+    def test_overshoot_fallback_soft_downgrades_and_learns_clean_recovery(self):
+        tracker = cv.CoastalAdaptiveTracker()
+        for _ in range(2):
+            tracker.begin_flick(self.rt, 'pond')
+            tracker.record_reticle_gain(8.0, 8.0)
+            tracker.finish_flick(self.rt, self.hit)
+        self.assertEqual(tracker.direct_confidence(200, 200), 2)
+
+        tracker.begin_flick(self.rt, 'pond')
+        trial = tracker._flick_trial
+        assert trial is not None
+        tracker.record_flick_result(overshot=True)
+        tracker.record_flick_result(overshot=True)
+        self.assertFalse(tracker.allow_flick())
+        # Confidence steps down from 2 -> 1 instead of wiping all learned evidence.
+        self.assertEqual(tracker.direct_confidence(200, 200), 1)
+        self.assertEqual(tracker.reticle_gain, (8.0, 8.0))
+        # A clean segmented recovery cast (up to 6 steps) can correct the overly high gain.
+        for _ in range(5):
+            trial.motion(direct=False, probing=False, retry=False)
+        tracker.record_reticle_gain(6.0, 6.0)
+        tracker.finish_flick(self.rt, self.hit)
+        assert tracker.reticle_gain is not None
+        self.assertLess(tracker.reticle_gain[0], 8.0)
+        self.assertLess(tracker.reticle_gain[1], 8.0)
+        self.assertEqual(FlickCalibration(('pond', 1920, 1200)).load(), tracker.reticle_gain)
+
+    def test_overshoot_recovery_does_not_seed_unobserved_axis_into_history(self):
+        # Single-axis calibrated cache: X=8.0 calibrated, Y unobserved (None -> runtime default 3.2).
+        FlickCalibration(('pond', 1920, 1200)).save((8.0, 3.2), (True, False))
+        tracker = cv.CoastalAdaptiveTracker()
+        tracker.begin_flick(self.rt, 'pond')
+        self.assertEqual(tracker.direct_confidence(200, 0), 1)
+        self.assertEqual(tracker.direct_confidence(0, 200), 0)
+
+        tracker.record_flick_result(overshot=True)
+        tracker.record_flick_result(overshot=True)
+        self.assertFalse(tracker.allow_flick())
+        # First real Y observation on the recovery cast must not be dampened by a fake 3.2 seed.
+        tracker.record_reticle_gain(8.0, 20.0, observed=(False, True))
+        tracker.finish_flick(self.rt, self.hit)
+        self.assertEqual(tracker.reticle_gain, (8.0, 20.0))
+        self.assertEqual(FlickCalibration(('pond', 1920, 1200)).load(), (8.0, 20.0))
 
     def test_outlier_bounded_and_median_keeps_stable_gain(self):
         tracker = cv.CoastalAdaptiveTracker()
@@ -109,9 +148,11 @@ class FlickCalibrationTests(unittest.TestCase):
         store = FlickCalibration(('pond', 1920, 1200))
         store.path.parent.mkdir(parents=True)
         for data in ('{', '[]', '{"version":2,"x":true,"y":5}', '{"version":2,"x":NaN,"y":1}',
-                     '{"version":2,"x":11,"y":2}', '{"version":1,"x":8,"y":2}'):
+                     '{"version":2,"x":41,"y":2}', '{"version":1,"x":8,"y":2}'):
             store.path.write_text(data, encoding='utf8')
             self.assertIsNone(store.load())
+        self.assertTrue(store.save((24.5, 35.0), (True, True)))
+        self.assertEqual(store.load(), (24.5, 35.0))
         self.assertTrue(store.save((5, 6), (True, True)))
         with patch('maapetit.agent.flick_calibration.os.replace', side_effect=PermissionError):
             self.assertFalse(store.save((9, 9), (True, True)))

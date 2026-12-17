@@ -36,7 +36,7 @@ class CoastalAdaptiveTrackerEncapsulationTests(unittest.TestCase):
             tracker.branch_bias["primary"] = 9.0  # type: ignore[index]
 
         tracker.record_reticle_gain(0.05, 99.0)
-        self.assertEqual(tracker.reticle_gain, (0.5, 10.0))
+        self.assertEqual(tracker.reticle_gain, (0.5, 40.0))
 
         tracker.observe_ai_ocean(has_ocean=True)
         self.assertEqual(tracker.last_ocean_mode, "ai_seg")
@@ -691,6 +691,84 @@ class ReticleServoAndAimFsmTests(unittest.TestCase):
         self.assertEqual(phase2.target.first_snap_miss_streak, 0)
         self.assertTrue(phase2.target.live_synced)
         self.assertTrue(any("已重锚" in m for m in logs))
+
+    def test_verified_center_nudge_splits_large_vertical_delta_and_ignores_failed_send(self) -> None:
+        fish = cv_mod.FishShadow(640, 380, 400, 82, (620, 365, 40, 30), 180, False, "ai_fish")
+        frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+        tracker = cv_mod.CoastalAdaptiveTracker()
+        tracker.record_reticle_gain(20.0, 20.0)
+        servo = cv_mod._ReticleServo(tracker, 1.0, flick=True)
+        moves: list[tuple[int, int]] = []
+
+        def send(_ctrl, dx, dy, **_kw):
+            self.assertLessEqual(abs(dy), 300)
+            moves.append((dx, dy))
+            return True
+
+        ret = cv_mod.CastReticle("hit", 640, 340, 0.95, 0.96, 0, 190)
+        sleeps: list[float] = []
+        rt = SimpleNamespace(
+            stopped=False,
+            controller=object(),
+            capture=lambda: frame,
+            sleep=lambda s: sleeps.append(s),
+            log=lambda *a, **kw: None,
+        )
+        res = cv_mod._confirm_verified_hit(
+            ret=ret,
+            phase=cv_mod._ApproachTarget(target=cv_mod._TrackedFish.from_live(fish, 0.0)),
+            now_t=0.0,
+            aim_deadline=4.5,
+            center_nudges_done=0,
+            quality_policy="all",
+            runtime=rt,  # type: ignore[arg-type]
+            servo=servo,
+            evidence=cv_mod._AimEvidence(last_frame=frame),
+            detect_reticle=lambda _f, _h: ret,
+            scan_fish=lambda _f, _ex, _snap: [fish],
+            abort_check=None,
+            move_fn=send,
+            monotonic_fn=lambda: 0.0,
+        )
+        self.assertIsInstance(res, cv_mod._RecheckContinue)
+        self.assertGreaterEqual(len(moves), 2)
+        self.assertEqual(sum(dy for _, dy in moves), 560)
+        self.assertEqual(sleeps, [cv_mod._CAST_CHUNK_GAP_S] * (len(moves) - 1))
+
+        # Failed send_single must not record stale motion into servo history.
+        servo.send_single(object(), ret, 0, 500, move_fn=lambda *_a, **_kw: False)
+        self.assertFalse(servo.has_motion_sample(ret))
+
+    def test_legacy_servo_clamp_uses_expected_travel_for_high_gain(self) -> None:
+        high_tracker = cv_mod.CoastalAdaptiveTracker()
+        high_tracker.record_reticle_gain(20.0, 20.0)
+        high_servo = cv_mod._ReticleServo(high_tracker, 1.0, flick=True)
+        before = cv_mod.CastReticle("miss", 500, 340, 0.9, 0.4, 8, 50)
+        high_servo.send_single(object(), before, 100, 0, move_fn=lambda *_a, **_kw: True)
+        # 100 counts / 20 gain = 5px expected; moving 5px is normal fine tracking, not clamped.
+        self.assertFalse(high_servo.is_clamped(cv_mod.CastReticle("miss", 505, 340, 0.9, 0.4, 8, 50)))
+        # Larger 440-count step (22px expected) moving only 1px is genuinely clamped.
+        high_servo.send_single(object(), before, 440, 0, move_fn=lambda *_a, **_kw: True)
+        self.assertTrue(high_servo.is_clamped(cv_mod.CastReticle("miss", 501, 340, 0.9, 0.4, 8, 50)))
+
+    def test_high_dpi_calibrated_servo_scales_step_and_direct_budget(self) -> None:
+        tracker = cv_mod.CoastalAdaptiveTracker()
+        tracker.record_reticle_gain(25.0, 25.0)
+        tracker.record_reticle_gain(25.0, 25.0)
+        self.assertEqual(tracker.reticle_gain, (25.0, 25.0))
+        servo = cv_mod._ReticleServo(tracker, 1.0, flick=True)
+        ret = cv_mod.CastReticle("miss", 500, 500, 0.9, 0.4, 8, 50)
+        # Non-direct fine approach at 60px should scale with gain (~825 counts) instead of stalling at 160 counts.
+        dx, dy = servo.approach_move(ret, 560, 500, 60.0)
+        self.assertEqual(dx, 825)
+        self.assertEqual(dy, 0)
+        # Direct vertical flick at 240px (6000 counts) should reach near-full distance instead of clipping at 2600.
+        _, d_dy = servo.approach_move(ret, 500, 260, 240.0, direct=True)
+        self.assertLessEqual(d_dy, -5800)
+        # Uncalibrated servo keeps conservative count caps.
+        uncal_servo = cv_mod._ReticleServo(cv_mod.CoastalAdaptiveTracker(), 1.0, flick=True)
+        u_dx, _ = uncal_servo.approach_move(ret, 800, 500, 300.0)
+        self.assertLessEqual(abs(u_dx), 360)
 
     def test_awaiting_target_steering_step_cancels_when_target_is_lost(self) -> None:
         servo = cv_mod._ReticleServo(cv_mod.CoastalAdaptiveTracker(), vertical_scale=1.0)
