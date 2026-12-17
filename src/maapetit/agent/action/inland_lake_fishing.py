@@ -123,6 +123,7 @@ from maapetit.agent.inland_fishing_vision import (
     INLAND_LOWER_READY_MIN_Y,
     INLAND_READY_MAX_DIST_PX,
     SKIP_ZONE_OUT_OF_RANGE_TTL_S,
+    SKIP_ZONE_RADIUS_PX,
     SKIP_ZONE_TTL_S,
     SkipZone,
     _build_inland_exclusion_mask,
@@ -658,8 +659,12 @@ def _approach_shore_airwall(
     )
     matched = match_fish_shadow(fishes, (exp_x, exp_y), max_distance=185.0, is_gold=target.is_gold)
     if matched is None and fishes:
-        ready = [f for f in fishes if is_ready_to_cast_inland(f)]
-        matched = ready[0] if ready else fishes[0]
+        ready = [f for f in fishes if is_ready_to_cast_inland(f, water_mask=post_water)]
+        if ready:
+            matched = ready[0]
+        else:
+            unblocked = [f for f in fishes if not is_fish_separated_by_land_barrier(f, post_water)]
+            matched = unblocked[0] if unblocked else fishes[0]
     return _ShoreApproachResult(
         matched,
         prev_frame,
@@ -2672,26 +2677,36 @@ def _run_confirmed_school_session(
         else:
             post_seg = segment_frame(approach_res.frame)
             post_water = post_seg.water_mask if (post_seg is not None and post_seg.water_px >= 2000) else None
-        if approach_res.target is None or is_fish_separated_by_land_barrier(approach_res.target, post_water):
-            # Record the skip zone in post-approach coordinates BEFORE returning so `_return_to_white_line`
-            # shifts it by the actual measured return displacement (even on partial/blocked returns).
-            skip_x = (
-                float(approach_res.target.cx)
-                if approach_res.target is not None
-                else float(initial_target.cx) + approach_res.cum_dx
+        land_barrier_abort = (
+            approach_res.target is not None
+            and is_fish_separated_by_land_barrier(approach_res.target, post_water)
+        )
+        if approach_res.target is None or land_barrier_abort:
+            abort_ttl = 10.0 if land_barrier_abort else 8.0
+            runtime.log(
+                "靠岸后鱼影与角色间隔着陆地屏障，跳过该区域并返回白线。"
+                if land_barrier_abort
+                else "靠岸后目标鱼影消失，跳过原区域并返回白线。",
+                detail=True,
             )
-            skip_y = (
-                float(approach_res.target.cy)
-                if approach_res.target is not None
-                else float(initial_target.cy) + approach_res.cum_dy
-            )
+            # Record the skip zone(s) in post-approach coordinates BEFORE returning so `_return_to_white_line`
+            # shifts them by the actual measured return displacement (even on partial/blocked returns).
+            init_shifted_x = float(initial_target.cx) + approach_res.cum_dx
+            init_shifted_y = float(initial_target.cy) + approach_res.cum_dy
+            skip_x = float(approach_res.target.cx) if approach_res.target is not None else init_shifted_x
+            skip_y = float(approach_res.target.cy) if approach_res.target is not None else init_shifted_y
             pending_skip_exp = task_time.monotonic() + 60.0
             skip_zones.append((skip_x, skip_y, pending_skip_exp))
+            if (
+                land_barrier_abort
+                and math.hypot(skip_x - init_shifted_x, skip_y - init_shifted_y) > 60.0
+            ):
+                skip_zones.append((init_shifted_x, init_shifted_y, pending_skip_exp))
             with timed("approach"):
                 _return_to_white_line(runtime, adapter, approach_res, plan_line_fn=plan_frame, skip_zones=skip_zones)
             now_after_return = task_time.monotonic()
             skip_zones[:] = [
-                (zx, zy, now_after_return + 8.0 if zexp == pending_skip_exp else zexp)
+                (zx, zy, now_after_return + abort_ttl if zexp == pending_skip_exp else zexp)
                 for zx, zy, zexp in skip_zones
             ]
             return ("continue", now_after_return + 1.2)
@@ -3444,7 +3459,23 @@ def run_inland_lake_fishing(
                     castable = []
                 else:
                     closer = retry.observe(castable, patrol.walk_seconds)
-                    castable = [closer] if closer is not None else []
+                    if closer is not None:
+                        castable = [closer]
+                    else:
+                        # Do not walk past another ready fish just to chase an out-of-range target.
+                        other_ready = [
+                            f
+                            for f in castable
+                            if is_ready_to_cast_inland(f, water_mask=water_mask)
+                            and math.hypot(f.cx - retry.target.cx, f.cy - retry.target.cy) > SKIP_ZONE_RADIUS_PX
+                        ]
+                        if other_ready:
+                            runtime.log("越界追踪期间沿途发现其他可钓鱼影，改钓新目标。", detail=True)
+                            skip_zones.append((retry.target.cx, retry.target.cy, now_t + SKIP_ZONE_OUT_OF_RANGE_TTL_S))
+                            counters.range_retry = None
+                            castable = other_ready
+                        else:
+                            castable = []
             approaching_fish = counters.range_retry is not None
             if castable:
                 ready_fishes = [f for f in castable if is_ready_to_cast_inland(f, water_mask=water_mask)]
