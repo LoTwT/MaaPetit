@@ -4791,6 +4791,42 @@ class InlandPatrolOscillationRegressionTests(unittest.TestCase):
         assert counters.range_retry is not None
         self.assertAlmostEqual(counters.range_retry.target.cx, 405.0, places=2)
         self.assertAlmostEqual(counters.range_retry.target.cy, 355.0, places=2)
+        expected_dist = math.hypot(405.0 - float(ilf.PLAYER_SCREEN_CENTER[0]), 355.0 - float(ilf.PLAYER_SCREEN_CENTER[1]))
+        self.assertAlmostEqual(counters.range_retry.start_distance, expected_dist, places=2)
+        # Observing the fish at the exact same position must NOT falsely look closer!
+        same_pos_fish = FishShadow(405.0, 355.0, 800, 52, (380, 335, 50, 40), expected_dist)
+        self.assertIsNone(counters.range_retry.observe([same_pos_fish], 1.0))
+
+        # 4. R3: Soft-stop cache in _approach_shore_airwall must invalidate on later captures
+        #    even when the capture backend reuses the same mutable numpy buffer in place.
+        mut_buf = np.zeros((720, 1280, 3), dtype=np.uint8)
+        seg_mut_calls = [0]
+        far_w = np.zeros((720, 1280), dtype=np.uint8)
+        far_w[:50, :60] = 255  # 3000px water far from player (>130px so soft-stop does NOT break)
+
+        def _cap_mut_shore() -> np.ndarray:
+            mut_buf[:] += 1
+            return mut_buf
+
+        def _seg_mut(_img: np.ndarray) -> InlandSegResult:
+            seg_mut_calls[0] += 1
+            return InlandSegResult(np.zeros_like(far_w), far_w, 0, 3000)
+
+        rt_r3 = SimpleNamespace(stopped=False, capture=_cap_mut_shore, sleep=lambda _s: None, log=lambda *_a, **_kw: None)
+        with (
+            patch.object(ilf, "_hold_keys_pulse"),
+            # pulse 0 moves (25px), pulse 1 soft-stops (6px -> seg #1), pulse 2 moves to max disp -> exits -> settled capture -> seg #2!
+            patch.object(ilf, "_measure_ground_shift_px", side_effect=[(25.0, 0.0), (6.0, 0.0), (210.0, 0.0)]),
+        ):
+            ilf._approach_shore_airwall(
+                rt_r3, _PopupAdapterStub(), target, mut_buf,  # type: ignore[arg-type]
+                detect_fish=lambda _f: [target],
+                plan_line_fn=lambda _f: ilf.LineContour2DPlan(found=True, at_dead_end=False, dist_to_line_px=80.0),
+                target_quality="all", skip_zones=[], water_mask=None,
+                segment_frame=_seg_mut,
+                detect_fish_with_water=lambda _f, _w: [target],
+            )
+        self.assertEqual(seg_mut_calls[0], 2)
 
 
 if __name__ == "__main__":

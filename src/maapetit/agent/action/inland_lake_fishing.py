@@ -42,6 +42,7 @@ from maapetit.agent.coastal_ai import get_fish_detector
 from maapetit.agent.coastal_samples import CoastalSampleCollector, submit_aim_samples
 from maapetit.agent.coastal_vision import (
     COAST_RED_LINE_ROI,
+    PLAYER_SCREEN_CENTER,
     AimResult,
     CoastalAdaptiveTracker,
     CoastalVision,
@@ -599,7 +600,6 @@ def _approach_shore_airwall(
     stall_streak = 0
     hit_airwall = False
     last_line_dist_px: float | None = None
-    cached_seg_frame: Frame | None = None
     cached_seg_res: InlandSegResult | None | object = _SEG_UNSET
 
     for pulse_idx in range(SHORE_APPROACH_MAX_PULSES):
@@ -614,6 +614,7 @@ def _approach_shore_airwall(
         cur_frame = runtime.capture()
         if cur_frame is None:
             break
+        cached_seg_res = _SEG_UNSET
         sdx, sdy = _measure_ground_shift_px(prev_frame, cur_frame)
         step_dist = math.hypot(sdx, sdy)
         prev_frame = cur_frame
@@ -627,7 +628,6 @@ def _approach_shore_airwall(
             at_water_edge = False
             if not hard_wall_after_step and moved_pulses >= 1 and segment_frame is not None:
                 seg_now = segment_frame(cur_frame)
-                cached_seg_frame = cur_frame
                 cached_seg_res = seg_now
                 wm_now = seg_now.water_mask if (seg_now is not None and seg_now.water_px >= 2000) else None
                 cur_shore_dist = _measure_shore_distance_px((exp_x, exp_y), wm_now)
@@ -659,6 +659,7 @@ def _approach_shore_airwall(
             settled = runtime.capture()
             if settled is not None:
                 prev_frame = settled
+                cached_seg_res = _SEG_UNSET
         if cum_dx != 0.0 or cum_dy != 0.0:
             skip_zones[:] = shift_skip_zones(
                 skip_zones, shift_dx=cum_dx, shift_dy=cum_dy, now=task_time.monotonic()
@@ -681,7 +682,7 @@ def _approach_shore_airwall(
 
     raw_fishes, post_water, post_water_ready = _scan_post_approach(
         prev_frame,
-        cached=cached_seg_res if (cached_seg_frame is prev_frame) else _SEG_UNSET,
+        cached=cached_seg_res,
     )
     if (moved_pulses > 0 or hit_airwall) and not raw_fishes and not runtime.stopped:
         # One quick 70ms recheck before walking all the way back to the white line (~4.3s),
@@ -2884,7 +2885,7 @@ def _run_confirmed_school_session(
                 if isinstance(ret_shift, tuple) and len(ret_shift) == 2:
                     ret_dx, ret_dy = float(ret_shift[0]), float(ret_shift[1])
             if not runtime.stopped and stop_ctrl.timed_stop() is None:
-                if approach_res is not None and approach_res.switched_target and not chained and not cancel_switches:
+                if approach_res is not None and (approach_res.switched_target or chained > 0 or cancel_switches > 0):
                     shifted_cx = float(cur_target.cx) + ret_dx
                     shifted_cy = float(cur_target.cy) + ret_dy
                     bx, by, bw, bh = cur_target.box
@@ -2893,7 +2894,10 @@ def _run_confirmed_school_session(
                         cx=shifted_cx,
                         cy=shifted_cy,
                         box=(int(round(bx + ret_dx)), int(round(by + ret_dy)), bw, bh),
-                        dist_to_player=math.hypot(shifted_cx - 640.0, shifted_cy - 450.0),
+                        dist_to_player=math.hypot(
+                            shifted_cx - float(PLAYER_SCREEN_CENTER[0]),
+                            shifted_cy - float(PLAYER_SCREEN_CENTER[1]),
+                        ),
                     )
                 else:
                     origin = initial_target if not chained and not cancel_switches else cur_target
