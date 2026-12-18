@@ -1249,12 +1249,79 @@ class ReticleServoAndAimFsmTests(unittest.TestCase):
             move_fn=lambda *_a, **_kw: True,
             monotonic_fn=lambda: 0.0,
             reuse_frame=frame1,
+            reuse_anchor_xy=(615, 340),
         )
         self.assertIsInstance(res_reuse, cv_mod._ExitHitLocked)
         self.assertEqual(cap_calls[0], 0)
         self.assertEqual(det_calls[0], 0)
         self.assertEqual(scan_calls[0], 1)
         self.assertEqual(abort_calls[0], 1)
+
+        # 2b. R2: Reuse frame with unseen fish MUST check drift against pre-nudge anchor:
+        #     - 170px jump (610 -> 780) on gold target with no detected fish -> REJECTS cast!
+        #     - 25px normal nudge (610 -> 635) with no detected fish -> STILL casts in 0 captures!
+        #     - Missing reuse_anchor_xy with no detected fish -> REJECTS cast!
+        gold_target = cv_mod.FishShadow(650, 340, 400, 82, (630, 325, 40, 30), 160, True, "ai_gold")
+        jumped_ret = cv_mod.CastReticle("hit", 780, 340, 0.95, 0.97, 0, 195)
+        res_jump = cv_mod._confirm_verified_hit(
+            ret=jumped_ret,
+            phase=cv_mod._ApproachTarget(target=cv_mod._TrackedFish.from_live(gold_target, 0.0)),
+            now_t=0.0,
+            aim_deadline=4.5,
+            center_nudges_done=1,
+            quality_policy="gold_only",
+            runtime=rt2,  # type: ignore[arg-type]
+            servo=servo,
+            evidence=cv_mod._AimEvidence(last_frame=frame0),
+            detect_reticle=lambda _f, _h: jumped_ret,
+            scan_fish=lambda _f, _ex, _snap: [],
+            abort_check=None,
+            move_fn=lambda *_a, **_kw: True,
+            monotonic_fn=lambda: 0.0,
+            reuse_frame=frame1,
+            reuse_anchor_xy=(610, 340),
+        )
+        self.assertIsInstance(res_jump, cv_mod._RecheckContinue)
+
+        small_nudge_ret = cv_mod.CastReticle("hit", 635, 340, 0.95, 0.97, 0, 195)
+        res_small = cv_mod._confirm_verified_hit(
+            ret=small_nudge_ret,
+            phase=cv_mod._ApproachTarget(target=cv_mod._TrackedFish.from_live(gold_target, 0.0)),
+            now_t=0.0,
+            aim_deadline=4.5,
+            center_nudges_done=1,
+            quality_policy="gold_only",
+            runtime=rt2,  # type: ignore[arg-type]
+            servo=servo,
+            evidence=cv_mod._AimEvidence(last_frame=frame0),
+            detect_reticle=lambda _f, _h: small_nudge_ret,
+            scan_fish=lambda _f, _ex, _snap: [],
+            abort_check=None,
+            move_fn=lambda *_a, **_kw: True,
+            monotonic_fn=lambda: 0.0,
+            reuse_frame=frame1,
+            reuse_anchor_xy=(610, 340),
+        )
+        self.assertIsInstance(res_small, cv_mod._ExitHitLocked)
+
+        res_no_anchor = cv_mod._confirm_verified_hit(
+            ret=small_nudge_ret,
+            phase=cv_mod._ApproachTarget(target=cv_mod._TrackedFish.from_live(gold_target, 0.0)),
+            now_t=0.0,
+            aim_deadline=4.5,
+            center_nudges_done=1,
+            quality_policy="all",
+            runtime=rt2,  # type: ignore[arg-type]
+            servo=servo,
+            evidence=cv_mod._AimEvidence(last_frame=frame0),
+            detect_reticle=lambda _f, _h: small_nudge_ret,
+            scan_fish=lambda _f, _ex, _snap: [],
+            abort_check=None,
+            move_fn=lambda *_a, **_kw: True,
+            monotonic_fn=lambda: 0.0,
+            reuse_frame=frame1,
+        )
+        self.assertIsInstance(res_no_anchor, cv_mod._RecheckContinue)
 
         # 3. End-to-end flick aim: fresh post-nudge frame reuses capture (3 total captures, not 4);
         #    duplicate post-nudge frame does NOT reuse and captures a fresh 4th frame.
@@ -1815,6 +1882,37 @@ class ReticleServoAndAimFsmTests(unittest.TestCase):
         self.assertLess(attempt_sums[6][1], 0)
         self.assertTrue(any("取消回拉命中红区" in m and "dir=left" in m and "alt=" not in m for m in logs))
 
+        # F2: When reticle is lost (r_hint is None), final attempt 6 pulls straight down (dx == 0),
+        #     avoiding a large blind sideways fling right before release.
+        blind_sums: list[tuple[int, int]] = []
+        b_sum = [0, 0]
+
+        def _b_move(_c, dx: int, dy: int, **_kw) -> bool:
+            b_sum[0] += dx
+            b_sum[1] += dy
+            return True
+
+        def _b_cap() -> np.ndarray:
+            blind_sums.append((b_sum[0], b_sum[1]))
+            b_sum[0] = 0
+            b_sum[1] = 0
+            return frame
+
+        ev_blind = cv_mod._AimEvidence(last_frame=frame, last_ret=None)
+        rt_b = SimpleNamespace(controller=object(), stopped=False, capture=_b_cap, sleep=lambda _s: None, log=lambda *_a, **_kw: None)
+        plan_b = cv_mod._execute_cancel_pull(
+            cv_mod._ExitNeedCancelPull(reason="no_reticle", abort_triggered=False, target=None),
+            runtime=rt_b, servo=servo, evidence=ev_blind,  # type: ignore[arg-type]
+            detect_reticle=lambda _f, _h: None,
+            move_fn=_b_move, ocean_side="left", cancel_direction=None,
+            verify_fish_before_release=True, quality_policy="all", track_coastal_target=True,
+            fast_red_release=False, scaled_cancel_pull=True,
+        )
+        self.assertIsInstance(plan_b, cv_mod._ReleaseCancelled)
+        self.assertEqual(len(blind_sums), 7)
+        self.assertEqual(blind_sums[6][0], 0)
+        self.assertGreater(blind_sums[6][1], 0)
+
     def test_flick_calibration_dual_governance_cold_start_and_overshoot_protection(self) -> None:
         from maapetit.agent.flick_calibration import GainHistory
 
@@ -2050,9 +2148,10 @@ class ReticleServoAndAimFsmTests(unittest.TestCase):
         ad = SimpleNamespace(release=lambda: None, check=lambda: None)
         fv_stub = SimpleNamespace(tool_tab_ready=False, rod_action_ready=False)
 
-        # 1. Stalled red reticle during awaiting_response exits immediately (no bounded retry)
-        #    and fast-releases on fresh red without extra cancel pull moves.
-        target = cv_mod.FishShadow(760, 340, 400, 82, (740, 325, 40, 30), 160, False, "ai_fish")
+        # 1. F1: Stalled red reticle with small expected travel (~15.5px -> awaiting_response=True,
+        #    is_clamped=False) MUST still exit immediately with reason="timeout" (no bounded retry)
+        #    and fast-release on fresh red without extra cancel pull moves.
+        target = cv_mod.FishShadow(708, 340, 400, 82, (688, 325, 40, 30), 160, False, "ai_fish")
         tracker = cv_mod.CoastalAdaptiveTracker()
         tracker.record_reticle_gain(4.0, 4.0)
         tracker.record_reticle_gain(4.0, 4.0)
@@ -2064,8 +2163,9 @@ class ReticleServoAndAimFsmTests(unittest.TestCase):
         def _sleep(s: float) -> None:
             t_val[0] += max(0.05, s)
 
-        # Initial miss -> direct flick -> settle on red (stationary) -> closed-loop move -> red stays stuck
-        # until awaiting_response deadline -> immediate exit + fast_red_release!
+        # Initial miss -> direct flick -> settle on red (680, 340) 28px from target (708, 340)
+        # -> closed-loop sends ~62 counts (expected=15.5px in [10,20) => awaiting_response=True, is_clamped=False!)
+        # -> stays stuck until awaiting_response deadline -> immediate timeout exit + fast_red_release!
         frame_idx = [0]
 
         def _fresh_frame() -> np.ndarray:
@@ -2099,7 +2199,8 @@ class ReticleServoAndAimFsmTests(unittest.TestCase):
                 verify_fish_before_release=True, predictive_lead=False, direct_first_move=True,
             )
         self.assertEqual(res.status, "cancelled")
-        self.assertTrue(any("落点未响应移动，取消本次瞄准" in m for m in logs))
+        self.assertEqual(res.cancel_reason, "timeout")
+        self.assertTrue(any("落点未响应移动，取消本次瞄准（timeout）" in m for m in logs))
         self.assertFalse(any("纠偏响应不足" in m for m in logs))
         self.assertTrue(any("落点已在不可抛红区，直接松手取消" in m for m in logs))
 

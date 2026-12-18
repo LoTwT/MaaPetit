@@ -1922,6 +1922,7 @@ def _fish_confirmed_target(
     detect_fish: FishDetectorFn,
     segment_frame: Callable[[Frame], InlandSegResult | None] | None = None,
     detect_fish_with_water: Callable[[Frame, Frame | None], list[FishShadow]] | None = None,
+    detect_fish_strict_with_water: Callable[[Frame, Frame | None], list[FishShadow]] | None = None,
     detect_weak_fish: Callable[[Frame, Frame], list[FishShadow]] | None = None,
     target_quality: str,
     verify_fish_before_release: bool,
@@ -1954,10 +1955,10 @@ def _fish_confirmed_target(
         exclude_near: tuple[float, float] | None = None,
     ) -> list[FishShadow]:
         wm: Frame | None = None
-        if segment_frame is not None and detect_fish_with_water is not None:
+        if segment_frame is not None and detect_fish_strict_with_water is not None:
             seg = segment_frame(img)
             wm = seg.water_mask if (seg is not None and seg.water_px >= 2000) else None
-            raw = detect_fish_with_water(img, wm)
+            raw = detect_fish_strict_with_water(img, wm)
         else:
             raw = detect_fish(img)
         fishes = filter_castable_inland_fishes(
@@ -2850,6 +2851,7 @@ def _run_confirmed_school_session(
             detect_fish=detect_fish,
             segment_frame=segment_frame,
             detect_fish_with_water=detect_fish_with_water,
+            detect_fish_strict_with_water=detect_fish_strict_with_water,
             detect_weak_fish=detect_weak_fish,
             target_quality=target_quality,
             verify_fish_before_release=verify_fish_before_release,

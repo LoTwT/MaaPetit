@@ -4789,7 +4789,14 @@ class InlandPatrolOscillationRegressionTests(unittest.TestCase):
         same_spot = FishShadow(588, 400, 800, 52, (563, 380, 50, 40), 56, False, "ai_fish")     # 4.47px < 30px!
         valid_moved = FishShadow(670, 380, 800, 52, (645, 360, 50, 40), 50, False, "ai_fish")   # 83.5px >= 30px & ready!
 
-        def _run_case(candidates: list[FishShadow], outcomes: list[object]) -> tuple[ilf._FishAttemptOutcome, int, list[tuple[float, float, float]]]:
+        def _run_case(
+            candidates: list[FishShadow],
+            outcomes: list[object],
+            *,
+            segment_frame=None,
+            detect_fish_with_water=None,
+            detect_fish_strict_with_water=None,
+        ) -> tuple[ilf._FishAttemptOutcome, int, list[tuple[float, float, float]]]:
             aim_calls = [0]
             outcome_iter = iter(outcomes)
             skip_zones: list[tuple[float, float, float]] = []
@@ -4820,6 +4827,9 @@ class InlandPatrolOscillationRegressionTests(unittest.TestCase):
                     Counter(), ilf._SessionCounters(), skip_zones,
                     target=escaped_target, target_frame=frame,
                     detect_fish=lambda _f: list(candidates),
+                    segment_frame=segment_frame,
+                    detect_fish_with_water=detect_fish_with_water,
+                    detect_fish_strict_with_water=detect_fish_strict_with_water,
                     target_quality="all", verify_fish_before_release=True,
                     predictive_lead=False, direct_first_move=False,
                     bite_timeout=20.0, reel_timeout=12.0, auto_eat=True, record_harvest=False,
@@ -4848,6 +4858,52 @@ class InlandPatrolOscillationRegressionTests(unittest.TestCase):
         )
         self.assertEqual(res3.status, "caught")
         self.assertEqual(calls3, 2)
+
+        # 3b. R1: Production recast path MUST use detect_fish_strict_with_water, NEVER the loose
+        #     for_escape=True detect_fish_with_water detector, even when loose detector sees weak fish.
+        water = np.full((720, 1280), 255, dtype=np.uint8)
+        seg_ok = InlandSegResult(np.zeros_like(water), water, 0, water.size)
+        loose_calls = [0]
+        strict_masks: list[object] = []
+
+        def _loose_det(_img: np.ndarray, _wm: object) -> list[FishShadow]:
+            loose_calls[0] += 1
+            return [valid_moved]
+
+        def _strict_empty(_img: np.ndarray, wm: object) -> list[FishShadow]:
+            strict_masks.append(wm)
+            return []
+
+        res_r1, calls_r1, _ = _run_case(
+            [valid_moved],
+            [CastEscaped(frame=frame)],
+            segment_frame=lambda _img: seg_ok,
+            detect_fish_with_water=_loose_det,
+            detect_fish_strict_with_water=_strict_empty,
+        )
+        self.assertEqual(res_r1.status, "miss")
+        self.assertEqual(calls_r1, 1)
+        self.assertEqual(loose_calls[0], 0)
+        self.assertTrue(len(strict_masks) >= 1 and strict_masks[0] is water)
+
+        # 3c. R1: When segment_frame returns None, strict detector still runs with wm=None and applies ready+30px filters.
+        none_masks: list[object] = []
+
+        def _strict_none(_img: np.ndarray, wm: object) -> list[FishShadow]:
+            none_masks.append(wm)
+            return [out_of_band, same_spot, valid_moved]
+
+        res_r1_none, calls_r1_none, _ = _run_case(
+            [],
+            [CastEscaped(frame=frame), CastCaught(name="鲤鱼", is_new=False)],
+            segment_frame=lambda _img: None,
+            detect_fish_with_water=_loose_det,
+            detect_fish_strict_with_water=_strict_none,
+        )
+        self.assertEqual(res_r1_none.status, "caught")
+        self.assertEqual(calls_r1_none, 2)
+        self.assertEqual(loose_calls[0], 0)
+        self.assertEqual(none_masks, [None])
 
         # 4. _make_inland_escape_checker logs diagnostic details when triggering on no_fish_streak and empty_streak.
         logs: list[str] = []
