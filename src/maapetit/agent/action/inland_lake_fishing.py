@@ -181,9 +181,9 @@ from maapetit.agent.tree_chopping_line import (
 
 PATROL_TICK_S: float = 0.12
 STEP_UNIT_S: float = 0.24
-FISH_CONFIRM_SETTLE_S: float = 0.12
-FLICK_CHAIN_INTERVAL_S = 0.075
-FLICK_CHAIN_MIN_WAIT_S = 0.036
+FISH_CONFIRM_SETTLE_S: float = 0.07
+FLICK_CHAIN_INTERVAL_S = 0.055
+FLICK_CHAIN_MIN_WAIT_S = 0.025
 FISH_CONFIRM_MATCH_PX: float = 95.0
 RIPPLE_CHECK_AFTER_S: float = 1.0  # Start observing the float, not yet protecting the cast.
 RIPPLE_SPLASH_END_S: float = 1.35  # Only the first burst can be the landing splash.
@@ -200,6 +200,7 @@ ESCAPE_EMPTY_MISS_STREAK: int = 5
 ESCAPE_MIN_WATER_PX_FOR_EMPTY: int = 10000
 ESCAPE_WEAK_RECHECK_CONF_FISH: float = 0.16
 RECAST_SEARCH_RADIUS_PX: float = 300.0
+RECAST_SAME_SPOT_MIN_DIST_PX: float = 30.0
 MAX_CHAINED_SCHOOL_CATCHES: int = 8
 MAX_MISSING_LINE_TICKS: int = 12
 MAX_TURNAROUND_STREAK: int = 2
@@ -683,15 +684,6 @@ def _approach_shore_airwall(
         prev_frame,
         cached=cached_seg_res,
     )
-    if (moved_pulses > 0 or hit_airwall) and not raw_fishes and not runtime.stopped:
-        # One quick 70ms recheck before walking all the way back to the white line (~4.3s),
-        # eliminating single-frame detector flicker right after stopping at the shore air-wall.
-        runtime.sleep(0.07)
-        if not runtime.stopped:
-            retry_frame = runtime.capture()
-            if retry_frame is not None:
-                prev_frame = retry_frame
-                raw_fishes, post_water, post_water_ready = _scan_post_approach(prev_frame)
     fishes = filter_castable_inland_fishes(
         raw_fishes,
         target_quality=target_quality,
@@ -1859,6 +1851,12 @@ def _make_inland_escape_checker(
                 return False
             empty_streak += 1
             if confirming and empty_streak > ESCAPE_EMPTY_MISS_STREAK:
+                if runtime is not None:
+                    runtime.log(
+                        f"游走提前收竿触发（空检, ref=({dx0},{dy0}), drop={drop_xy}, "
+                        f"bobber={anchored_bobber_xy}, elapsed={elapsed:.1f}s, streak={empty_streak}）。",
+                        detail=True,
+                    )
                 return True
             return _decision(empty_streak >= ESCAPE_EMPTY_MISS_STREAK)
 
@@ -1891,6 +1889,13 @@ def _make_inland_escape_checker(
         no_fish_streak += 1
         required = ESCAPE_MISS_STREAK + int(gold_target)
         if confirming and no_fish_streak > required:
+            if runtime is not None:
+                runtime.log(
+                    f"游走提前收竿触发（远离, ref=({dx0},{dy0}), drop={drop_xy}, "
+                    f"bobber={anchored_bobber_xy}, nearest={nearest_dist:.0f}px, "
+                    f"eff_r={eff_radius:.0f}px, elapsed={elapsed:.1f}s, streak={no_fish_streak}）。",
+                    detail=True,
+                )
             return True
         return _decision(no_fish_streak >= required)
 
@@ -1943,13 +1948,29 @@ def _fish_confirmed_target(
     def _timed_stop_pending() -> bool:
         return stop_ctrl.timed_stop() is not None
 
-    def _retry_candidates(img: Frame) -> list[FishShadow]:
-        return filter_castable_inland_fishes(
-            detect_fish(img),
+    def _retry_candidates(
+        img: Frame,
+        *,
+        exclude_near: tuple[float, float] | None = None,
+    ) -> list[FishShadow]:
+        wm: Frame | None = None
+        if segment_frame is not None and detect_fish_with_water is not None:
+            seg = segment_frame(img)
+            wm = seg.water_mask if (seg is not None and seg.water_px >= 2000) else None
+            raw = detect_fish_with_water(img, wm)
+        else:
+            raw = detect_fish(img)
+        fishes = filter_castable_inland_fishes(
+            raw,
             target_quality=target_quality,
             skip_zones=skip_zones,
             now=task_time.monotonic(),
         )
+        ready = [f for f in fishes if is_ready_to_cast_inland(f, water_mask=wm)]
+        if exclude_near is not None:
+            ex, ey = exclude_near
+            ready = [f for f in ready if math.hypot(f.cx - ex, f.cy - ey) >= RECAST_SAME_SPOT_MIN_DIST_PX]
+        return ready
 
     gold_tag = "金边高品质" if cur_target.is_gold else ""
     runtime.log(
@@ -2181,10 +2202,11 @@ def _fish_confirmed_target(
             and not _timed_stop_pending()
             and (isinstance(loop_outcome, CastEscaped) or loop_outcome.frame is not None)
         ):
+            recast_exclude = (float(cur_target.cx), float(cur_target.cy))
             refreshed = reacquire_nearby_fish(
                 runtime,
                 cur_target,
-                _retry_candidates,
+                lambda img: _retry_candidates(img, exclude_near=recast_exclude),
                 first_frame=loop_outcome.frame,
                 search_radius_px=RECAST_SEARCH_RADIUS_PX,
             )
@@ -2954,28 +2976,7 @@ def _run_confirmed_school_session(
             if is_ready_to_cast_inland(f, water_mask=after_water)
         ]
         if not nearby_ready:
-            # Post-catch splash/ripples can momentarily hide a neighboring fish shadow;
-            # check one quick stationary retry frame (~0.10s) reusing `after_water` before
-            # paying the round-trip penalty to walk back onto the white line.
-            runtime.sleep(0.10)
-            if runtime.stopped:
-                break
-            retry_cap = runtime.capture()
-            if retry_cap is None:
-                break
-            chain_frame_at = task_time.monotonic()
-            nearby_ready = [
-                f
-                for f in filter_castable_inland_fishes(
-                    detect_fish_with_water(retry_cap, after_water),
-                    target_quality=target_quality,
-                    skip_zones=skip_zones,
-                    now=task_time.monotonic(),
-                )
-                if is_ready_to_cast_inland(f, water_mask=after_water)
-            ]
-            if not nearby_ready:
-                break
+            break
         chain_confirm_detect = (
             (lambda img: detect_fish_strict_with_water(img, after_water))
             if (after_water is not None and detect_fish_strict_with_water is not None)

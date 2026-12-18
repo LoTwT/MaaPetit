@@ -1371,7 +1371,7 @@ class InlandLakeFishingLoopTests(unittest.TestCase):
             cx=380, cy=330, area_px=900, peak_contrast=75, box=(350, 310, 60, 40),
             dist_to_player=275, is_gold=False, source="ai_fish",
         )
-        for flick, scan, delay in ((False, 0.025, 0.050), (False, 0.150, 0.036), (True, 0.025, 0.050), (True, 0.150, 0.036)):
+        for flick, scan, delay in ((False, 0.025, 0.030), (False, 0.150, 0.025), (True, 0.025, 0.030), (True, 0.150, 0.025)):
             runtime = FakeRuntime()
             with (
                 self.subTest(flick=flick, scan=scan),
@@ -4130,7 +4130,7 @@ class InlandPatrolOscillationRegressionTests(unittest.TestCase):
         self.assertGreaterEqual(len(detect_kwargs), 1)
         self.assertTrue(all(kw.get("use_inland_seg") is False for kw in detect_kwargs))
 
-    def test_school_chaining_retries_transient_empty_frame_and_reuses_water_mask(self) -> None:
+    def test_school_chaining_exits_immediately_on_empty_water_and_reuses_water_mask_when_present(self) -> None:
         from ._fishing_fakes import FakeRuntime
 
         fish = FishShadow(
@@ -4139,6 +4139,34 @@ class InlandPatrolOscillationRegressionTests(unittest.TestCase):
         )
         water = np.full((720, 1280), 255, dtype=np.uint8)
         seg_res = InlandSegResult(np.zeros_like(water), water, 0, water.size)
+
+        # 1. Empty post-catch frame exits immediately without sleeping or re-capturing.
+        seg_calls_empty = [0]
+        runtime_empty = FakeRuntime()
+        with (
+            patch.object(ilf, "MAX_CHAINED_SCHOOL_CATCHES", 2),
+            patch.object(ilf, "_fish_confirmed_target", return_value=ilf._FishAttemptOutcome("caught")) as cast_empty,
+        ):
+            ilf._run_confirmed_school_session(
+                runtime_empty, None, SimpleNamespace(restore_pitch_quick=lambda *_: None),
+                initial_target=fish, initial_frame=runtime_empty.frames[0], water_mask=water, approach_shore=False,
+                segment_frame=lambda _img: (seg_calls_empty.__setitem__(0, seg_calls_empty[0] + 1), seg_res)[1],
+                plan_frame=None,
+                detect_fish=lambda _: self.fail("should not fall back to detect_fish on empty water"),
+                detect_fish_with_water=lambda _img, _wm: [],
+                detect_fish_strict_with_water=lambda _img, _wm: self.fail("should not confirm when empty"),
+                c_vision=None, f_vision=None, detector=None, fd_vision=None,
+                adaptive_tracker=None, stop_ctrl=SimpleNamespace(check=lambda _: None, timed_stop=lambda: None),
+                net_guard=None, tracker=None, harvest_counts=None, counters=ilf._SessionCounters(), skip_zones=[],
+                target_quality="all", verify_fish_before_release=True, predictive_lead=False, direct_first_move=True,
+                bite_timeout=20, reel_timeout=12, auto_eat=False, record_harvest=False,
+                footprints_vision=None, footprints_state=None,
+            )
+        self.assertEqual(cast_empty.call_count, 1)
+        self.assertEqual(seg_calls_empty[0], 1)
+        self.assertEqual(runtime_empty.sleeps, [])
+
+        # 2. Ready fish on first post-catch frame chains immediately and reuses water_mask.
         seg_calls = 0
 
         def _seg(_img: np.ndarray) -> InlandSegResult:
@@ -4146,7 +4174,6 @@ class InlandPatrolOscillationRegressionTests(unittest.TestCase):
             seg_calls += 1
             return seg_res
 
-        scan_seq = iter([[], [fish]])
         strict_confirm_masks: list[object] = []
 
         def _strict_detect(_img: np.ndarray, wm: object) -> list[FishShadow]:
@@ -4163,7 +4190,7 @@ class InlandPatrolOscillationRegressionTests(unittest.TestCase):
                 initial_target=fish, initial_frame=runtime.frames[0], water_mask=water, approach_shore=False,
                 segment_frame=_seg, plan_frame=None,
                 detect_fish=lambda _: self.fail("should reuse water_mask via detect_fish_strict_with_water"),
-                detect_fish_with_water=lambda _img, _wm: next(scan_seq, []),
+                detect_fish_with_water=lambda _img, _wm: [fish],
                 detect_fish_strict_with_water=_strict_detect,
                 c_vision=None, f_vision=None, detector=None, fd_vision=None,
                 adaptive_tracker=None, stop_ctrl=SimpleNamespace(check=lambda _: None, timed_stop=lambda: None),
@@ -4512,8 +4539,8 @@ class InlandPatrolOscillationRegressionTests(unittest.TestCase):
         assert res_fb.target is not None
         self.assertEqual((res_fb.target.cx, res_fb.target.cy), (450, 320))
 
-    def test_shore_approach_empty_frame_retry_land_barrier_switch_and_quick_pitch(self) -> None:
-        # 1. Empty first post-approach frame retries once (70ms) and recovers fish instead of aborting.
+    def test_shore_approach_no_empty_retry_land_barrier_switch_and_quick_pitch(self) -> None:
+        # 1. Empty post-approach frame returns immediately without an extra 70ms sleep/retry.
         f0 = np.zeros((720, 1280, 3), dtype=np.uint8)
         f1 = np.ones((720, 1280, 3), dtype=np.uint8)
         target = FishShadow(450, 340, 800, 52, (425, 320, 50, 40), 220)
@@ -4529,7 +4556,7 @@ class InlandPatrolOscillationRegressionTests(unittest.TestCase):
 
         def _det(img: np.ndarray) -> list[FishShadow]:
             scan_calls[0] += 1
-            return [] if scan_calls[0] == 1 else [target]
+            return []
 
         with (
             patch.object(ilf, "_hold_keys_pulse"),
@@ -4541,9 +4568,9 @@ class InlandPatrolOscillationRegressionTests(unittest.TestCase):
                 plan_line_fn=lambda _f: ilf.LineContour2DPlan(True, 0.0, 0.0, 80.0, 220.0, False),
                 target_quality="all", skip_zones=[], water_mask=None,
             )
-        self.assertEqual(scan_calls[0], 2)
-        self.assertIn(0.07, sleeps)
-        self.assertIsNotNone(res.target)
+        self.assertEqual(scan_calls[0], 1)
+        self.assertNotIn(0.07, sleeps)
+        self.assertIsNone(res.target)
 
         # 2. When matched fish near exp_xy is behind a land barrier, switch to another unblocked fish in same frame.
         water = np.zeros((720, 1280), dtype=np.uint8)
@@ -4751,6 +4778,110 @@ class InlandPatrolOscillationRegressionTests(unittest.TestCase):
                 detect_fish_with_water=lambda _f, _w: [target],
             )
         self.assertEqual(seg_mut_calls[0], 2)
+
+    def test_escape_recast_filters_unready_and_same_spot_and_logs_escape_details(self) -> None:
+        from collections import Counter
+        from maapetit.agent.fishing_shared import CastCaught, CastEscaped, CastStamina, FallbackEatRecovered
+
+        frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+        escaped_target = FishShadow(590, 404, 800, 52, (565, 384, 50, 40), 53, False, "ai_fish")
+        out_of_band = FishShadow(520, 140, 800, 52, (495, 120, 50, 40), 305, False, "ai_fish")  # cy < 255 -> not ready!
+        same_spot = FishShadow(588, 400, 800, 52, (563, 380, 50, 40), 56, False, "ai_fish")     # 4.47px < 30px!
+        valid_moved = FishShadow(670, 380, 800, 52, (645, 360, 50, 40), 50, False, "ai_fish")   # 83.5px >= 30px & ready!
+
+        def _run_case(candidates: list[FishShadow], outcomes: list[object]) -> tuple[ilf._FishAttemptOutcome, int, list[tuple[float, float, float]]]:
+            aim_calls = [0]
+            outcome_iter = iter(outcomes)
+            skip_zones: list[tuple[float, float, float]] = []
+            rt = SimpleNamespace(
+                stopped=False, capture=lambda: frame, sleep=lambda _s: None,
+                log=lambda *_a, **_kw: None,
+            )
+            stats_stub = SimpleNamespace(
+                try_detect_account=lambda *_a, **_kw: None,
+                sync=lambda *_a, **_kw: None,
+                flush=lambda *_a, **_kw: None,
+                record_catch=lambda *_a, **_kw: None,
+            )
+            stop_stub = SimpleNamespace(timed_stop=lambda: None, note_catch=lambda: None)
+            tracker = CoastalAdaptiveTracker()
+
+            def _aim(*_a, **_kw) -> AimResult:
+                aim_calls[0] += 1
+                return AimResult("hit_cast", frame, (590, 404))
+
+            with (
+                patch.object(ilf, "aim_and_cast_reticle", side_effect=_aim),
+                patch.object(ilf, "finish_cast_and_reel", side_effect=lambda *_a, **_kw: next(outcome_iter)),
+                patch.object(ilf, "try_fallback_eat", return_value=FallbackEatRecovered(eaten=1, next_recoveries=1)),
+            ):
+                res = ilf._fish_confirmed_target(
+                    rt, _PopupAdapterStub(), SimpleNamespace(reticle_ready=False), None, None, None, tracker, stop_stub, None, stats_stub,  # type: ignore[arg-type]
+                    Counter(), ilf._SessionCounters(), skip_zones,
+                    target=escaped_target, target_frame=frame,
+                    detect_fish=lambda _f: list(candidates),
+                    target_quality="all", verify_fish_before_release=True,
+                    predictive_lead=False, direct_first_move=False,
+                    bite_timeout=20.0, reel_timeout=12.0, auto_eat=True, record_harvest=False,
+                    footprints_vision=None, footprints_state=None,  # type: ignore[arg-type]
+                )
+            return res, aim_calls[0], skip_zones
+
+        # 1. Out-of-ready-band + same-spot (<30px) candidates are both rejected -> no 2nd cast, adds skip zone.
+        res1, calls1, skips1 = _run_case([out_of_band, same_spot], [CastEscaped(frame=frame)])
+        self.assertEqual(res1.status, "miss")
+        self.assertEqual(calls1, 1)
+        self.assertEqual(len(skips1), 1)
+
+        # 2. Genuine moved ready-band fish (>=30px away) IS accepted for 1 in-place recast.
+        res2, calls2, _ = _run_case(
+            [out_of_band, same_spot, valid_moved],
+            [CastEscaped(frame=frame), CastCaught(name="鲤鱼", is_new=False)],
+        )
+        self.assertEqual(res2.status, "caught")
+        self.assertEqual(calls2, 2)
+
+        # 3. After stamina eat (not escape), same-spot (<30px) ready fish IS still reacquired.
+        res3, calls3, _ = _run_case(
+            [same_spot],
+            [CastStamina(frame=frame), CastCaught(name="鲤鱼", is_new=False)],
+        )
+        self.assertEqual(res3.status, "caught")
+        self.assertEqual(calls3, 2)
+
+        # 4. _make_inland_escape_checker logs diagnostic details when triggering on no_fish_streak and empty_streak.
+        logs: list[str] = []
+        rt_log = SimpleNamespace(log=lambda m, **_kw: logs.append(m))
+        far_fish = FishShadow(900, 400, 800, 52, (875, 380, 50, 40), 260, False, "ai_fish")
+        chk_far, _ = ilf._make_inland_escape_checker(
+            drop_xy=(420, 360),
+            detect_fish=lambda _f: [far_fish],
+            runtime=rt_log,  # type: ignore[arg-type]
+        )
+        triggered = False
+        for i in range(6):
+            f_i = np.full((720, 1280, 3), i * 10, dtype=np.uint8)
+            if chk_far(f_i, 3.0 + i * 0.5, 0.0):
+                triggered = True
+                break
+        self.assertTrue(triggered)
+        self.assertTrue(any("游走提前收竿触发（远离" in m and "ref=(420,360)" in m and "nearest=" in m for m in logs))
+
+        logs_empty: list[str] = []
+        rt_empty = SimpleNamespace(log=lambda m, **_kw: logs_empty.append(m))
+        chk_empty, _ = ilf._make_inland_escape_checker(
+            drop_xy=(420, 360),
+            detect_fish=lambda _f: [],
+            runtime=rt_empty,  # type: ignore[arg-type]
+        )
+        triggered_empty = False
+        for i in range(8):
+            f_i = np.full((720, 1280, 3), i * 10, dtype=np.uint8)
+            if chk_empty(f_i, 12.0 + i * 0.5, 0.0):
+                triggered_empty = True
+                break
+        self.assertTrue(triggered_empty)
+        self.assertTrue(any("游走提前收竿触发（空检" in m and "ref=(420,360)" in m for m in logs_empty))
 
 
 if __name__ == "__main__":
