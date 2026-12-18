@@ -26,7 +26,6 @@ class FlickTrial:
 
     previous_candidates: dict[int, list[float]]
     values: list[float | None] = field(default_factory=lambda: [None, None])
-    direct_observed: list[bool] = field(default_factory=lambda: [False, False])
     confirmed_large: list[bool] = field(default_factory=lambda: [False, False])
     confirmed_large_values: list[float | None] = field(default_factory=lambda: [None, None])
     overshot_axes: list[bool] = field(default_factory=lambda: [False, False])
