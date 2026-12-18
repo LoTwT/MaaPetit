@@ -176,3 +176,24 @@ class FlickCalibrationTests(unittest.TestCase):
         g_rev = hist.accept(1, 2.0, g, confirmed_large=True)
         self.assertGreaterEqual(g_rev, round(4.8 * 0.92, 4))
         self.assertNotAlmostEqual(g_rev, 3.12, places=2)
+
+    def test_first_cast_confirmed_large_is_bounded_and_converges_cleanly(self):
+        from maapetit.agent.flick_calibration import GainHistory
+
+        # A noisy Cast-1 confirmed_large (10.34 from 3.2) is bounded to +75% (5.60) instead of vaulting to 10.34,
+        # and then Cast 2 reaches true 7.56 cleanly.
+        hist = GainHistory((None, None))
+        g1 = hist.accept(1, 10.3417, 3.2, confirmed_large=True)
+        self.assertAlmostEqual(g1, round(3.2 * 1.75, 4), places=4)
+        self.assertEqual(hist.samples[1], [g1])
+        g2 = hist.accept(1, 7.6, g1, confirmed_large=True)
+        self.assertAlmostEqual(g2, round(g1 * 1.35, 4), places=4)
+        self.assertFalse(hist.is_established(1))
+
+        # High-DPI mouse (true gain 20.0) still converges smoothly within 6 casts without stalling.
+        hi = GainHistory((None, None))
+        g = 3.2
+        for _ in range(6):
+            g = hi.accept(0, 20.0, g, confirmed_large=True)
+        self.assertGreater(g, 16.0)
+        self.assertTrue(hi.is_established(0))

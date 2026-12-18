@@ -87,21 +87,38 @@ class GainHistory:
             self._large_shift_sign[axis] = 0
 
         self._accepted_count[axis] += 1
+        if not window:
+            if is_large:
+                limit = current * 0.75
+                clamped = round(
+                    max(FLICK_GAIN_MIN, min(FLICK_GAIN_MAX, current + max(-limit, min(limit, value - current)))),
+                    4,
+                )
+                window.append(clamped)
+                return clamped
+            window.append(value)
+            return value
+
         window.append(value)
         del window[:-5]
-        if len(window) == 1:
-            return value
-        if self._accepted_count[axis] >= 4:
-            self._established[axis] = True
 
-        # Cold-start establishing phase (unseeded axis with < 4 total accepted casts):
+        # Cold-start establishing phase (unseeded axis with <= 4 total accepted casts):
         # allow a confirmed large shift to relocate quickly (+-35% per cast) and drop stale
         # low seeds so one early near-shore cast cannot pin convergence to +8%/cast for an hour.
         if is_large and not self._established[axis]:
-            window[:] = [value]
             limit = current * 0.35
             delta = value - current
-            return round(current + max(-limit, min(limit, delta)), 4)
+            result = round(
+                max(FLICK_GAIN_MIN, min(FLICK_GAIN_MAX, current + max(-limit, min(limit, delta)))),
+                4,
+            )
+            window[:] = [result]
+            if self._accepted_count[axis] >= 4:
+                self._established[axis] = True
+            return result
+
+        if self._accepted_count[axis] >= 4:
+            self._established[axis] = True
 
         # Established / disk-seeded steady state: once established, never re-enter cold-start
         # even if the window shrinks; require two consecutive same-direction casts confirming

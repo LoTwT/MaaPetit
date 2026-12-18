@@ -3952,7 +3952,21 @@ class _ReticleServo:
                 and observed > gain
             )
             block_upward = block_upward_on_overshoot or block_upward_after_direct
-            if (direct or self.flick) and abs(delta - expected) > tolerance:
+            if self.flick and self._tracker.axis_established(axis):
+                # In observed = sent / delta space, symmetric delta error (+-25%) becomes an
+                # asymmetric upward ratchet ([0.80g, 1.333g]). Once established, cap upward
+                # observations tightly at 1.25g while allowing clean direct overshoots down to
+                # 0.65g (abs(delta) >= 20) so an inflated gain settles back down without waiting
+                # for two-step confirmation.
+                if observed > gain:
+                    out_of_tolerance = observed > gain * 1.25
+                elif direct and abs(delta) >= 20:
+                    out_of_tolerance = observed < gain * 0.65
+                else:
+                    out_of_tolerance = observed < gain * 0.75
+            else:
+                out_of_tolerance = (direct or self.flick) and abs(delta - expected) > tolerance
+            if out_of_tolerance:
                 undershoot_closed_loop = self.flick and not direct and observed > gain * 1.45
                 min_delta = 14 if undershoot_closed_loop else 20
                 if not self.flick or abs(delta) < min_delta:
@@ -4890,6 +4904,7 @@ class _RecheckContinue:
     now_t: float
     sleep_s: float | None
     center_nudge_used: bool = False
+    retargeted: bool = False
 
 
 _VerifiedHitOutcome = (
@@ -5099,10 +5114,12 @@ def _confirm_verified_hit(
     # existing deadline, using the new fish position if one was found.
     next_phase = phase
     next_now = now_t
+    retargeted = False
     if relocated is not None:
         reanchored = _TrackedFish.from_live(relocated, monotonic_fn())
         next_phase = _ApproachTarget(target=reanchored)
         next_now = reanchored.last_seen_at
+        retargeted = True
         runtime.log("抛竿前复核未锁定目标，重新定位鱼影继续瞄准。", detail=True)
     elif isinstance(phase, (_ApproachTarget, _MicroProbing)):
         next_phase = replace(phase, target=phase.target.with_cleared_velocity())
@@ -5113,6 +5130,7 @@ def _confirm_verified_hit(
         ret=recheck_ret,
         now_t=next_now,
         sleep_s=0.065 if recheck_ret is None else None,
+        retargeted=retargeted,
     )
 
 
@@ -5484,22 +5502,28 @@ def aim_and_cast_reticle(
                         runtime.sleep(0.08)
                         continue
                 # After a closed-loop move pushes a previously visible reticle off-screen, pull back
-                # 50% of that move once instead of blindly pushing upward off the top edge.
+                # 50% of that move on streak 2 (with a -240 upward floor when the move went downward
+                # into the bottom grass lip), and pull back a second 50% on streak 3 if the move
+                # pushed strongly upward off the top edge.
+                strong_upward_loss = last_move_delta is not None and last_move_delta[1] < -160
                 if (
                     trace_approach
                     and reticle_ever_seen
                     and not settling
                     and post_flick_pullbacks == 0
-                    and not mid_aim_pullback_used
                     and last_move_delta is not None
-                    and missing_ret_streak == 2
+                    and (
+                        (not mid_aim_pullback_used and missing_ret_streak == 2)
+                        or (strong_upward_loss and missing_ret_streak == 3)
+                    )
                 ):
                     max_pb_x = max(460, min(2200, int(round(220.0 * servo.gain_x))))
                     max_pb_y = max(260, min(1400, int(round(140.0 * servo.gain_y))))
                     pb_dx = max(-max_pb_x, min(max_pb_x, int(round(-last_move_delta[0] * 0.50))))
                     pb_dy = max(-max_pb_y, min(max_pb_y, int(round(-last_move_delta[1] * 0.50))))
+                    if unhide_upward_on_miss and last_move_delta[1] >= 0 and pb_dy > -240:
+                        pb_dy = -240
                     mid_aim_pullback_used = True
-                    last_move_delta = None
                     if pb_dx != 0 or pb_dy != 0:
                         runtime.log(
                             f"闭环纠偏后准星丢失，反向限幅回拉 ({pb_dx},{pb_dy}) 尝试找回。",
@@ -5517,13 +5541,18 @@ def aim_and_cast_reticle(
                         ret_fresh_after_move = False
                         runtime.sleep(0.08)
                         continue
-                # On sunken inland ponds, the initial reticle can spawn tucked beneath the overhanging
-                # grass cliff lip at the bottom edge of the pond; nudging the reticle upward reveals it.
-                # Only trigger when the reticle has never appeared yet, ramping progressively in flick mode
-                # (-240 gentle -> 50*gain_y -> 75*gain_y) so shallow lips are not overshot on step 1.
+                # On sunken inland ponds, the initial reticle (or a downward closed-loop move) can
+                # tuck beneath the overhanging grass cliff lip; ramp upward (-240 -> 50*gain_y ->
+                # 75*gain_y) unless a strong upward closed-loop move pushed off the top edge.
+                mid_aim_unhide_fallback = (
+                    trace_approach
+                    and reticle_ever_seen
+                    and not strong_upward_loss
+                    and (missing_ret_streak in (3, 4) or (last_move_delta is None and missing_ret_streak == 2))
+                )
                 if (
                     unhide_upward_on_miss
-                    and (not trace_approach or not reticle_ever_seen)
+                    and (not trace_approach or not reticle_ever_seen or mid_aim_unhide_fallback)
                     and not settling
                     and post_flick_pullbacks == 0
                     and missing_ret_streak in (2, 3, 4)
@@ -5547,6 +5576,10 @@ def aim_and_cast_reticle(
                             f"抛竿落点仍未显露，加大上移幅度（第 {missing_ret_streak - 1} 次, dy={unhide_dy}）。",
                             detail=True,
                         )
+                    if mid_aim_unhide_fallback:
+                        servo.clear_history()
+                        if trial is not None:
+                            trial.rejected = "闭环丢失回拉"
                     unhide_chunks = (
                         _split_reticle_move(0, unhide_dy, max_dy_chunk=260)
                         if trace_approach
@@ -5786,6 +5819,8 @@ def aim_and_cast_reticle(
                     break
                 phase = recheck_res.phase
                 now_t = recheck_res.now_t
+                if recheck_res.retargeted and trial is not None:
+                    trial.rejected = "目标重定位"
                 if recheck_res.center_nudge_used:
                     center_nudges_done += 1
                     post_nudge_anchor_xy = (

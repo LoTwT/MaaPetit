@@ -1527,6 +1527,41 @@ class ReticleServoAndAimFsmTests(unittest.TestCase):
         self.assertIn((0, -240), nf_moves)
         self.assertTrue(any("尝试上移落点显露（dy=-240）" in m for m in nf_logs))
 
+        # 6. Mid-aim downward closed-loop loss gets >= -240 floor on streak 2 and escalates to -375/-562 on streaks 3-4;
+        #    strong upward closed-loop loss pulls down twice (streaks 2-3) and never pushes upward on streak 4.
+        low_target = _fish(720, 560, dist=200)
+        dn_logs: list[str] = []
+        dn_frames = iter([f0, f0, f1, f0, f1, f0, f1, f0, f1, f0, f1])
+        dn_rings = iter([
+            _ret("miss", 520, 420), _ret("miss", 700, 480), _ret("miss", 700, 480),  # settle -> downward closed-loop (+dx, +dy)
+            None, None, None, None,  # streaks 1..4 -> streak 2 (-240 floor), streak 3 (-375), streak 4 (-562)
+            _ret("hit", 720, 560), _ret("hit", 720, 560),
+        ])
+        res_dn, dn_moves = _run_aim(
+            _aim_rt(lambda: next(dn_frames, f1), logs=dn_logs), lambda *_a, **_kw: next(dn_rings, None),
+            low_target, tracker=_tracker(4.7, 7.5), unhide=True,
+        )
+        self.assertEqual(res_dn.status, "hit_cast")
+        self.assertTrue(any("闭环纠偏后准星丢失，反向限幅回拉" in m for m in dn_logs))
+        self.assertTrue(any("第 2 次, dy=-375" in m for m in dn_logs))
+        self.assertTrue(any("第 3 次, dy=-562" in m for m in dn_logs))
+        self.assertTrue(any(dy <= -240 for _, dy in dn_moves))
+
+        up_logs: list[str] = []
+        up_frames = iter([f0, f0, f1, f0, f1, f0, f1, f0, f1, f0, f1])
+        up_rings = iter([
+            _ret("miss", 520, 480), _ret("red", 702, 474), _ret("red", 702, 474),  # settle -> strong upward closed-loop (dy < -160)
+            None, None, None, None,  # streaks 1..4 -> 2 downward pullbacks (streaks 2 & 3), NO upward unhide on streak 4!
+            _ret("hit", 812, 166), _ret("hit", 812, 166),
+        ])
+        res_up, _ = _run_aim(
+            _aim_rt(lambda: next(up_frames, f1), logs=up_logs), lambda *_a, **_kw: next(up_rings, None),
+            high_target, tracker=_tracker(4.7, 7.5), unhide=True,
+        )
+        self.assertEqual(res_up.status, "hit_cast")
+        self.assertEqual(sum(1 for m in up_logs if "闭环纠偏后准星丢失，反向限幅回拉" in m), 2)
+        self.assertFalse(any("加大上移幅度" in m for m in up_logs))
+
     def test_awaiting_response_forward_diagonal_travel_and_retry_near_threshold(self) -> None:
         servo = cv_mod._ReticleServo(_tracker(6.0, 6.0, samples=1), 1.0, flick=True)
         servo.send_single(object(), _ret("miss", 500, 350), 600, 0, move_fn=lambda *_a, **_kw: True)  # expected (+100, 0)
@@ -1706,6 +1741,43 @@ class ReticleServoAndAimFsmTests(unittest.TestCase):
             else:
                 self.assertGreater(tr_dpi.reticle_gain[0], 5.2)
                 self.assertLessEqual(tr_dpi.reticle_gain[0], round(4.6 * 1.20, 4))
+
+        # 5. Established axis breaks upward tolerance ratchet: inflated gain 6.2 accepts clean direct overshoot
+        #    obs=4.5 (0.726g >= 0.65g) to learn downward, while rejecting damped obs=8.0 (1.29g > 1.25g).
+        tr_inf = _tracker(6.2, 7.5)
+        tr_inf._gain_history = GainHistory((6.2, 7.5))
+        tr_inf.begin_flick(rt, "pond")  # type: ignore[arg-type]
+        assert tr_inf._flick_trial is not None
+        servo_inf = cv_mod._ReticleServo(tr_inf, 1.0, flick=True)
+        servo_inf.send_single(object(), r0, 400, 0, move_fn=lambda *_a, **_kw: True)
+        servo_inf.calibrate(_ret("miss", 550, 400), direct=True)  # obs=8.0 (1.29*6.2 > 1.25g) -> rejected!
+        self.assertIsNone(tr_inf._flick_trial.values[0])
+        servo_inf.clear_history()
+        servo_inf.send_single(object(), r0, 450, 0, move_fn=lambda *_a, **_kw: True)
+        servo_inf.calibrate(_ret("miss", 600, 400), direct=True)  # obs=4.5 (0.726*6.2 >= 0.65g) -> accepted downward!
+        self.assertAlmostEqual(tr_inf._flick_trial.values[0] or 0.0, 0.75 * 6.2 + 0.25 * 4.5, places=4)
+
+        # 6. Mid-aim target relocation in _confirm_verified_hit rejects trial so retargeted moves cannot poison gain.
+        f0 = np.zeros((720, 1280, 3), dtype=np.uint8)
+        fish_orig = _fish(640, 340)
+        fish_reloc = _fish(780, 340)
+        tr_reloc = _tracker(3.2, 7.5, samples=1)
+        rt_reloc = _aim_rt(lambda: f0)
+        tr_reloc.begin_flick(rt_reloc, "pond")  # type: ignore[arg-type]
+        reloc_rings = iter([
+            _ret("hit", 640, 340),  # initial hit
+            _ret("miss", 640, 340),  # recheck slipped -> relocated to fish_reloc -> sets trial.rejected!
+            _ret("hit", 780, 340),  # hit on fish_reloc
+            _ret("hit", 780, 340),  # confirmed cast
+        ])
+        reloc_scans = iter([[fish_reloc], [fish_reloc], [fish_reloc]])
+        res_reloc, _ = _run_aim(
+            rt_reloc, lambda *_a, **_kw: next(reloc_rings, None), fish_orig,
+            tracker=tr_reloc, fish_detector=lambda _f: next(reloc_scans, [fish_reloc]),
+        )
+        self.assertEqual(res_reloc.status, "hit_cast")
+        assert tr_reloc._flick_trial is not None
+        self.assertEqual(tr_reloc._flick_trial.rejected, "目标重定位")
 
     def test_center_nudge_does_not_calibrate_or_count_as_trial_correction(self) -> None:
         frame = np.zeros((720, 1280, 3), dtype=np.uint8)
