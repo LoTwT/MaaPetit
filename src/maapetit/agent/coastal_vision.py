@@ -473,13 +473,17 @@ class CoastalAdaptiveTracker:
             return
         x, y = trial.values
         if allow_partial_large:
-            if not trial.confirmed_large[0]:
+            if trial.confirmed_large[0] and trial.confirmed_large_values[0] is not None:
+                x = trial.confirmed_large_values[0]
+            else:
                 x = None
                 if 0 in trial.previous_candidates:
                     self._correction_gain[0] = trial.previous_candidates[0]
                 else:
                     self._correction_gain.pop(0, None)
-            if not trial.confirmed_large[1]:
+            if trial.confirmed_large[1] and trial.confirmed_large_values[1] is not None:
+                y = trial.confirmed_large_values[1]
+            else:
                 y = None
                 if 1 in trial.previous_candidates:
                     self._correction_gain[1] = trial.previous_candidates[1]
@@ -648,10 +652,15 @@ class CoastalAdaptiveTracker:
                 if direct:
                     self._flick_trial.values[axis] = value
                     self._flick_trial.direct_observed[axis] = True
-                elif confirmed_large[axis] or not self._flick_trial.direct_observed[axis]:
+                    if confirmed_large[axis]:
+                        self._flick_trial.confirmed_large[axis] = True
+                        self._flick_trial.confirmed_large_values[axis] = value
+                elif confirmed_large[axis]:
                     self._flick_trial.values[axis] = value
-                if confirmed_large[axis]:
                     self._flick_trial.confirmed_large[axis] = True
+                    self._flick_trial.confirmed_large_values[axis] = value
+                elif not self._flick_trial.direct_observed[axis] and not self._flick_trial.confirmed_large[axis]:
+                    self._flick_trial.values[axis] = value
             return
         x, y = self._reticle_samples
         self._reticle_samples = (min(2, x + int(observed[0])), min(2, y + int(observed[1])))
@@ -4024,8 +4033,11 @@ class _ReticleServo:
         if progress >= threshold:
             return False
         # Accept clear forward screen travel when diagonal boundary sliding or
-        # skewed gain reduces the collinear projection while keeping positive progress.
-        if actual >= (6.0 if near else 8.0) and progress >= 2.0:
+        # skewed gain reduces the collinear projection while keeping meaningful forward progress
+        # (>= 35% of actual screen travel and >= 3.5px / 2.5px forward).
+        min_actual = 6.0 if near else 8.0
+        min_forward = max(2.5 if near else 3.5, actual * 0.35)
+        if actual >= min_actual and progress >= min_forward:
             return False
         return True
 
@@ -4091,18 +4103,23 @@ class _ReticleServo:
         *,
         move_fn: Callable[..., object],
         between_chunks: Callable[[], None] | None = None,
-    ) -> None:
+    ) -> tuple[int, int]:
         self._history.clear()
         self._sample_consumed = False
         chunks = _split_reticle_move(dx, dy, max_dx_chunk=460 if between_chunks else None)
+        sent_dx = 0
+        sent_dy = 0
         for index, (step_dx, step_dy) in enumerate(chunks):
             if index and between_chunks is not None:
                 between_chunks()
             if move_fn(controller, step_dx, step_dy, humanize=False) is False:
                 # The requested total no longer describes the cursor displacement.
                 self._gain_candidate.clear()
-                return
+                return (sent_dx, sent_dy)
+            sent_dx += step_dx
+            sent_dy += step_dy
         self._history.record(ret, (dx, dy))
+        return (sent_dx, sent_dy)
 
     def approach_move(
         self,
@@ -5297,6 +5314,7 @@ def aim_and_cast_reticle(
     last_flick_delta: tuple[int, int] | None = None
     post_flick_pullbacks = 0
     ret_fresh_after_move = False
+    pre_move_pixels: Frame | None = None
     skip_next_calibrate = False
 
     def _detect_reticle(img: Frame, hint: tuple[int, int] | None = None) -> CastReticle | None:
@@ -5347,6 +5365,8 @@ def aim_and_cast_reticle(
             ret = _detect_reticle(frame, None if missing_ret_streak > 0 or retry_pixels is not None else servo.predict_hint())
             evidence.last_ret = ret
             ret_fresh_after_move = ret is not None
+            if ret_fresh_after_move:
+                pre_move_pixels = None
             if abort_check is not None:
                 abort_reason = abort_check(frame, ret)
                 if abort_reason:
@@ -5421,6 +5441,7 @@ def aim_and_cast_reticle(
                             if idx:
                                 runtime.sleep(_CAST_CHUNK_GAP_S)
                             relative_camera(runtime.controller, cdx, cdy, humanize=False)
+                        pre_move_pixels = frame[::16, ::16].copy()
                         ret_fresh_after_move = False
                         runtime.sleep(0.08)
                         continue
@@ -5430,6 +5451,7 @@ def aim_and_cast_reticle(
                     if missing_ret_streak == 2:
                         runtime.log("未识别到抛竿落点，疑似被岸边草地遮挡，尝试上移落点显露。", detail=True)
                     relative_camera(runtime.controller, 0, -240, humanize=False)
+                    pre_move_pixels = frame[::16, ::16].copy()
                     ret_fresh_after_move = False
                     runtime.sleep(0.09)
                     continue
@@ -5649,6 +5671,7 @@ def aim_and_cast_reticle(
                 now_t = recheck_res.now_t
                 if recheck_res.center_nudge_used:
                     center_nudges_done += 1
+                    pre_move_pixels = evidence.last_frame[::16, ::16].copy()
                     ret_fresh_after_move = False
                     skip_next_calibrate = True
                     if trace_approach:
@@ -5755,11 +5778,12 @@ def aim_and_cast_reticle(
                     probing=isinstance(phase, _MicroProbing) and phase.step > 0,
                 )
             need_chunk_gap = step_outcome.direct or abs(move_delta[0]) > 460 or abs(move_delta[1]) > 260
-            servo.send_split(
+            actual_delta = servo.send_split(
                 runtime.controller, ret, move_delta[0], move_delta[1], move_fn=relative_camera,
                 between_chunks=(lambda: runtime.sleep(_CAST_CHUNK_GAP_S)) if need_chunk_gap else None,
             )
             skip_next_calibrate = False
+            pre_move_pixels = frame[::16, ::16].copy()
             ret_fresh_after_move = False
             if trace_approach:
                 response = _CastResponse(
@@ -5767,7 +5791,7 @@ def aim_and_cast_reticle(
                     near=near_correction or retrying,
                 )
             settling = step_outcome.direct
-            last_flick_delta = move_delta if step_outcome.direct else None
+            last_flick_delta = actual_delta if (step_outcome.direct and actual_delta != (0, 0)) else None
             runtime.sleep(_CAST_DIRECT_SETTLE_S if settling else _CAST_AIM_STEP_SETTLE_S)
 
         if loop_exit is None:
@@ -5805,15 +5829,22 @@ def aim_and_cast_reticle(
             ):
                 chk_red = runtime.capture()
                 evidence.last_frame = chk_red
-                fresh_red = detect_runtime_reticle(
-                    coastal,
-                    runtime,
-                    chk_red,
-                    hint_xy=(evidence.last_ret.cx, evidence.last_ret.cy),
-                    prefer_red=True,
+                chk_sub = chk_red[::16, ::16]
+                frame_changed = (
+                    pre_move_pixels is None
+                    or chk_sub.shape != pre_move_pixels.shape
+                    or not np.array_equal(chk_sub, pre_move_pixels)
                 )
-                evidence.last_ret = fresh_red
-                ret_fresh_after_move = fresh_red is not None
+                if frame_changed:
+                    fresh_red = detect_runtime_reticle(
+                        coastal,
+                        runtime,
+                        chk_red,
+                        hint_xy=(evidence.last_ret.cx, evidence.last_ret.cy),
+                        prefer_red=True,
+                    )
+                    evidence.last_ret = fresh_red
+                    ret_fresh_after_move = fresh_red is not None
             plan = _execute_cancel_pull(
                 loop_exit,
                 runtime=runtime,
