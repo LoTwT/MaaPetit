@@ -4778,10 +4778,12 @@ def _execute_cancel_pull(
                 land_tx, land_ty = far_land_tx, 570
             elif attempt < 4:
                 land_tx, land_ty = near_bank_tx, 500
-            elif attempt < 6:
-                land_tx, land_ty = 640, 510
-            else:
+            elif attempt == 4:
                 land_tx, land_ty = 640, 480
+            elif attempt == 5:
+                land_tx, land_ty = near_bank_tx, 420
+            else:
+                land_tx, land_ty = 640, 420
         else:
             land_tx = far_land_tx
             land_ty = 570 if attempt < 4 else 630
@@ -4904,6 +4906,7 @@ def _confirm_verified_hit(
     center_min_offset: float = _COASTAL_CAST_CENTER_MIN_OFFSET,
     reuse_frame: Frame | None = None,
     reuse_anchor_xy: tuple[int, int] | None = None,
+    confirm_unseen_hit: bool = False,
 ) -> _VerifiedHitOutcome:
     """Recheck a coastal solid-ring lock before release, nudging once if off-center."""
     cur_target = _phase_target(phase)
@@ -4948,6 +4951,71 @@ def _confirm_verified_hit(
     drift = math.hypot(anchor[0] - preview_xy[0], anchor[1] - preview_xy[1])
     stable_lock = (reuse_frame is None or reuse_anchor_xy is not None) and drift <= _COASTAL_CAST_RECHECK_DRIFT
     can_cast_without_detection = stable_lock and relocated is None and not wrong_quality
+    if (
+        confirm_unseen_hit
+        and recheck_ret is not None
+        and recheck_ret.state == "hit"
+        and nearby is None
+        and can_cast_without_detection
+        and monotonic_fn() + 0.12 < aim_deadline
+    ):
+        # For chained casts where no independent fish shadow was detected under the solid ring,
+        # confirm the lock persists 65ms later and re-scan fish so post-catch ripples/fleeing fish
+        # do not trigger immediate empty casts.
+        runtime.sleep(_CAST_AIM_STEP_SETTLE_S)
+        if runtime.stopped:
+            return _ExitUserStopped(frame=frame)
+        frame2 = runtime.capture()
+        evidence.last_frame = frame2
+        evidence.last_aim_frame = frame2
+        recheck_ret2 = detect_reticle(frame2, (recheck_ret.cx, recheck_ret.cy))
+        evidence.last_ret = recheck_ret2
+        if abort_check is not None:
+            abort_reason2 = abort_check(frame2, recheck_ret2)
+            if abort_reason2:
+                return _ExitNeedCancelPull(
+                    reason=str(abort_reason2),
+                    abort_triggered=True,
+                    target=cur_target,
+                )
+        if runtime.stopped:
+            return _ExitUserStopped(frame=frame2)
+        if monotonic_fn() >= aim_deadline:
+            return _ExitNeedCancelPull(
+                reason="timeout",
+                abort_triggered=False,
+                target=cur_target,
+            )
+        if (
+            recheck_ret2 is not None
+            and recheck_ret2.state == "hit"
+            and math.hypot(recheck_ret2.cx - recheck_ret.cx, recheck_ret2.cy - recheck_ret.cy) <= 25.0
+            and math.hypot(recheck_ret2.cx - preview_xy[0], recheck_ret2.cy - preview_xy[1])
+            <= _COASTAL_CAST_RECHECK_DRIFT
+        ):
+            recheck_fish2 = scan_fish(frame2, None, _phase_first_live_snap(phase))
+            if runtime.stopped:
+                return _ExitUserStopped(frame=frame2)
+            compatible2 = [f for f in recheck_fish2 if not require_gold or f.is_gold]
+            anchor2 = (recheck_ret2.cx, recheck_ret2.cy)
+            nearby2 = match_fish_shadow(compatible2, anchor2, max_distance=_COASTAL_CAST_VERIFY_RADIUS)
+            relocated2 = nearby2 or match_fish_shadow(compatible2, anchor2, max_distance=_CAST_TARGET_SNAP_RADIUS)
+            wrong_quality2 = require_gold and match_fish_shadow(
+                recheck_fish2, anchor2, max_distance=_COASTAL_CAST_VERIFY_RADIUS, is_gold=False,
+            ) is not None
+            if nearby2 is not None or (relocated2 is None and not wrong_quality2):
+                frame = frame2
+                recheck_ret = recheck_ret2
+                nearby = nearby2
+            else:
+                runtime.log("抛竿前复核：连钓无鱼影二次确认发现目标偏移，重新瞄准。", detail=True)
+                recheck_ret = recheck_ret2
+                relocated = relocated2
+                can_cast_without_detection = False
+        else:
+            runtime.log("抛竿前复核：连钓无鱼影白实线二次确认未维持锁定，重新瞄准。", detail=True)
+            recheck_ret = recheck_ret2
+            can_cast_without_detection = False
     if recheck_ret is not None and recheck_ret.state == "hit" and (nearby is not None or can_cast_without_detection):
         confirmed_target = cur_target
         if nearby is not None:
@@ -5171,6 +5239,7 @@ def aim_and_cast_reticle(
     predictive_lead: bool = True,
     direct_first_move: bool = False,
     unhide_upward_on_miss: bool = False,
+    confirm_unseen_hit: bool = False,
 ) -> AimResult:
     """Hold Left Mouse Button and closed-loop steer the cast reticle onto a fish until solid HIT.
 
@@ -5234,7 +5303,10 @@ def aim_and_cast_reticle(
     last_red_gap: float | None = None
     last_red_target_xy: tuple[float, float] | None = None
     last_flick_delta: tuple[int, int] | None = None
+    last_move_delta: tuple[int, int] | None = None
     post_flick_pullbacks = 0
+    mid_aim_pullback_used = False
+    reticle_ever_seen = False
     ret_fresh_after_move = False
     pre_move_pixels: Frame | None = None
     skip_next_calibrate = False
@@ -5378,12 +5450,69 @@ def aim_and_cast_reticle(
                         ret_fresh_after_move = False
                         runtime.sleep(0.08)
                         continue
+                # After a closed-loop move pushes a previously visible reticle off-screen, pull back
+                # 50% of that move once instead of blindly pushing upward off the top edge.
+                if (
+                    trace_approach
+                    and reticle_ever_seen
+                    and not settling
+                    and post_flick_pullbacks == 0
+                    and not mid_aim_pullback_used
+                    and last_move_delta is not None
+                    and missing_ret_streak == 2
+                ):
+                    max_pb_x = max(460, min(2200, int(round(220.0 * servo.gain_x))))
+                    max_pb_y = max(260, min(1400, int(round(140.0 * servo.gain_y))))
+                    pb_dx = max(-max_pb_x, min(max_pb_x, int(round(-last_move_delta[0] * 0.50))))
+                    pb_dy = max(-max_pb_y, min(max_pb_y, int(round(-last_move_delta[1] * 0.50))))
+                    mid_aim_pullback_used = True
+                    last_move_delta = None
+                    if pb_dx != 0 or pb_dy != 0:
+                        runtime.log(
+                            f"闭环纠偏后准星丢失，反向限幅回拉 ({pb_dx},{pb_dy}) 尝试找回。",
+                            detail=True,
+                        )
+                        servo.clear_history()
+                        if trial is not None:
+                            trial.rejected = "闭环丢失回拉"
+                        pb_chunks = _split_reticle_move(pb_dx, pb_dy, max_dx_chunk=460, max_dy_chunk=260)
+                        for idx, (cdx, cdy) in enumerate(pb_chunks):
+                            if idx:
+                                runtime.sleep(_CAST_CHUNK_GAP_S)
+                            relative_camera(runtime.controller, cdx, cdy, humanize=False)
+                        pre_move_pixels = frame[::16, ::16].copy()
+                        ret_fresh_after_move = False
+                        runtime.sleep(0.08)
+                        continue
                 # On sunken inland ponds, the initial reticle can spawn tucked beneath the overhanging
                 # grass cliff lip at the bottom edge of the pond; nudging the reticle upward reveals it.
-                if unhide_upward_on_miss and not settling and post_flick_pullbacks == 0 and missing_ret_streak in (2, 3, 4):
+                # Only trigger when the reticle has never appeared yet, and scale by gain_y in flick mode.
+                if (
+                    unhide_upward_on_miss
+                    and not reticle_ever_seen
+                    and not settling
+                    and post_flick_pullbacks == 0
+                    and missing_ret_streak in (2, 3, 4)
+                ):
+                    unhide_dy = (
+                        -max(240, min(900, int(round(75.0 * servo.gain_y))))
+                        if trace_approach
+                        else -240
+                    )
                     if missing_ret_streak == 2:
-                        runtime.log("未识别到抛竿落点，疑似被岸边草地遮挡，尝试上移落点显露。", detail=True)
-                    relative_camera(runtime.controller, 0, -240, humanize=False)
+                        runtime.log(
+                            f"未识别到抛竿落点，疑似被岸边草地遮挡，尝试上移落点显露（dy={unhide_dy}）。",
+                            detail=True,
+                        )
+                    unhide_chunks = (
+                        _split_reticle_move(0, unhide_dy, max_dy_chunk=260)
+                        if trace_approach
+                        else [(0, unhide_dy)]
+                    )
+                    for idx, (cdx, cdy) in enumerate(unhide_chunks):
+                        if idx and trace_approach:
+                            runtime.sleep(_CAST_CHUNK_GAP_S)
+                        relative_camera(runtime.controller, cdx, cdy, humanize=False)
                     pre_move_pixels = frame[::16, ::16].copy()
                     ret_fresh_after_move = False
                     runtime.sleep(0.09)
@@ -5399,10 +5528,13 @@ def aim_and_cast_reticle(
                 runtime.sleep(0.07)
                 continue
 
+            reticle_ever_seen = True
             missing_ret_streak = 0
             if not settling or post_flick_pullbacks > 0:
                 last_flick_delta = None
+            last_move_delta = None
             post_flick_pullbacks = 0
+            mid_aim_pullback_used = False
             cur_target = _phase_target(phase)
             if debug_hud.is_active():
                 debug_hud.update_fishing(
@@ -5604,6 +5736,7 @@ def aim_and_cast_reticle(
                     center_min_offset=38.0 if trace_approach else _COASTAL_CAST_CENTER_MIN_OFFSET,
                     reuse_frame=post_nudge_frame,
                     reuse_anchor_xy=reuse_anchor,
+                    confirm_unseen_hit=confirm_unseen_hit,
                 )
                 if not isinstance(recheck_res, _RecheckContinue):
                     loop_exit = recheck_res
@@ -5741,6 +5874,7 @@ def aim_and_cast_reticle(
                 )
             settling = step_outcome.direct
             last_flick_delta = actual_delta if (step_outcome.direct and actual_delta != (0, 0)) else None
+            last_move_delta = actual_delta if (not step_outcome.direct and actual_delta != (0, 0)) else None
             runtime.sleep(_CAST_DIRECT_SETTLE_S if settling else _CAST_AIM_STEP_SETTLE_S)
 
         if loop_exit is None:

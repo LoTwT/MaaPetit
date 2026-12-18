@@ -2237,6 +2237,174 @@ class ReticleServoAndAimFsmTests(unittest.TestCase):
         self.assertEqual(res2.status, "hit_cast")
         self.assertEqual(cap_count[0], 6)
 
+    def test_r7_scaled_unhide_mid_aim_pullback_chained_unseen_confirm_and_cancel_bank_waypoints(self) -> None:
+        f0 = np.zeros((720, 1280, 3), dtype=np.uint8)
+        f1 = np.full((720, 1280, 3), 25, dtype=np.uint8)
+        ad = SimpleNamespace(release=lambda: None, check=lambda: None)
+        fv_stub = SimpleNamespace(tool_tab_ready=False, rod_action_ready=False)
+
+        # 1. Opening no_reticle at gain_y=7.5 scales unhide upward by 75*7.5=-562 (split into <=260 chunks).
+        target = cv_mod.FishShadow(640, 340, 400, 82, (620, 325, 40, 30), 160, False, "ai_fish")
+        tr_unhide = cv_mod.CoastalAdaptiveTracker()
+        tr_unhide.record_reticle_gain(4.7, 7.5)
+        tr_unhide.record_reticle_gain(4.7, 7.5)
+        unhide_moves: list[tuple[int, int]] = []
+        unhide_logs: list[str] = []
+        unhide_rings = iter([
+            None,  # streak 1
+            None,  # streak 2 -> scaled unhide dy=-562!
+            cv_mod.CastReticle("hit", 640, 340, 0.95, 0.97, 0, 195),
+            cv_mod.CastReticle("hit", 640, 340, 0.95, 0.97, 0, 195),
+        ])
+        rt_u = SimpleNamespace(
+            controller=object(), stopped=False, capture_vertical_scale=1.0,
+            capture=lambda: f0, sleep=lambda _s: None,
+            log=lambda m, **_kw: unhide_logs.append(m), find_text=lambda *_a, **_kw: None,
+        )
+        with (
+            patch("maapetit.agent.fishing_vision.set_left_hold"),
+            patch("maapetit.agent.navigation.controller.relative_camera", side_effect=lambda _c, dx, dy, **_kw: unhide_moves.append((dx, dy)) or True),
+        ):
+            res_u = cv_mod.aim_and_cast_reticle(
+                rt_u, ad, SimpleNamespace(detect_cast_reticle=lambda *_a, **_kw: next(unhide_rings, None)), fv_stub,  # type: ignore[arg-type]
+                mode="strict", initial_target=target, ocean_side="right",
+                fish_detector=lambda _f: [target], tracker=tr_unhide,
+                verify_fish_before_release=True, predictive_lead=False,
+                direct_first_move=True, unhide_upward_on_miss=True,
+            )
+        self.assertEqual(res_u.status, "hit_cast")
+        self.assertEqual(sum(dy for _dx, dy in unhide_moves), -562)
+        self.assertTrue(all(abs(dy) <= 260 for _dx, dy in unhide_moves))
+        self.assertTrue(any("尝试上移落点显露（dy=-562）" in m for m in unhide_logs))
+
+        # 2. Mid-aim closed-loop move that loses reticle pulls back 50% instead of pushing further up via unhide.
+        high_target = cv_mod.FishShadow(812, 166, 400, 82, (792, 151, 40, 30), 280, False, "ai_fish")
+        tr_mid = cv_mod.CoastalAdaptiveTracker()
+        tr_mid.record_reticle_gain(4.7, 7.5)
+        tr_mid.record_reticle_gain(4.7, 7.5)
+        mid_moves: list[tuple[int, int]] = []
+        mid_logs: list[str] = []
+        mid_frames = iter([f0, f0, f1, f0, f1, f0, f1, f0, f1])
+        mid_rings = iter([
+            cv_mod.CastReticle("miss", 520, 480, 0.9, 0.4, 8, 50),   # initial -> direct flick
+            cv_mod.CastReticle("red", 702, 474, 0.9, 0.8, 0, 100),   # settle #1
+            cv_mod.CastReticle("red", 702, 474, 0.9, 0.8, 0, 100),   # settle #2 -> closed-loop move (+dx, -dy)
+            None,  # streak 1 after closed-loop move
+            None,  # streak 2 -> mid-aim pullback (-dx, +dy), NOT unhide_upward!
+            cv_mod.CastReticle("hit", 812, 166, 0.95, 0.97, 0, 195),
+            cv_mod.CastReticle("hit", 812, 166, 0.95, 0.97, 0, 195),
+        ])
+        rt_m = SimpleNamespace(
+            controller=object(), stopped=False, capture_vertical_scale=1.0,
+            capture=lambda: next(mid_frames, f1), sleep=lambda _s: None,
+            log=lambda m, **_kw: mid_logs.append(m), find_text=lambda *_a, **_kw: None,
+        )
+        with (
+            patch("maapetit.agent.fishing_vision.set_left_hold"),
+            patch("maapetit.agent.navigation.controller.relative_camera", side_effect=lambda _c, dx, dy, **_kw: mid_moves.append((dx, dy)) or True),
+        ):
+            res_m = cv_mod.aim_and_cast_reticle(
+                rt_m, ad, SimpleNamespace(detect_cast_reticle=lambda *_a, **_kw: next(mid_rings, None)), fv_stub,  # type: ignore[arg-type]
+                mode="strict", initial_target=high_target, ocean_side="right",
+                fish_detector=lambda _f: [high_target], tracker=tr_mid,
+                verify_fish_before_release=True, predictive_lead=False,
+                direct_first_move=True, unhide_upward_on_miss=True,
+            )
+        self.assertEqual(res_m.status, "hit_cast")
+        self.assertTrue(any("闭环纠偏后准星丢失，反向限幅回拉" in m for m in mid_logs))
+        self.assertFalse(any("疑似被岸边草地遮挡" in m for m in mid_logs))
+        # Pullback chunks must move opposite to (+dx, -dy), i.e., dx < 0 and dy > 0.
+        self.assertTrue(any(dx < 0 and dy > 0 for dx, dy in mid_moves))
+
+        # 3. confirm_unseen_hit=True (chained cast only): rejects vanished lock AND rejects relocated fish on frame2,
+        #    while accepting a steady lock with <=25px drift.
+        servo = cv_mod._ReticleServo(tr_unhide, 1.0, flick=True)
+        hit_ret = cv_mod.CastReticle("hit", 640, 340, 0.95, 0.97, 0, 195)
+        miss_ret = cv_mod.CastReticle("miss", 640, 340, 0.90, 0.40, 8, 50)
+        reloc_fish = cv_mod.FishShadow(760, 340, 400, 82, (740, 325, 40, 30), 160, False, "ai_fish")  # 120px away!
+        rt_c = SimpleNamespace(stopped=False, controller=object(), capture=lambda: f1, sleep=lambda _s: None, log=lambda *_a, **_kw: None)
+
+        seq_drop = iter([hit_ret, miss_ret])
+        res_drop = cv_mod._confirm_verified_hit(
+            ret=hit_ret, phase=cv_mod._ApproachTarget(target=cv_mod._TrackedFish.from_live(target, 0.0)),
+            now_t=0.0, aim_deadline=4.5, center_nudges_done=0, quality_policy="all",
+            runtime=rt_c, servo=servo, evidence=cv_mod._AimEvidence(last_frame=f0),  # type: ignore[arg-type]
+            detect_reticle=lambda _f, _h: next(seq_drop), scan_fish=lambda _f, _ex, _snap: [],
+            abort_check=None, move_fn=lambda *_a, **_kw: True, monotonic_fn=lambda: 0.0,
+            confirm_unseen_hit=True,
+        )
+        self.assertIsInstance(res_drop, cv_mod._RecheckContinue)
+
+        # Frame 1: no fish; Frame 2: hit persists, but fish re-appears 120px away (relocated) -> rejects!
+        scan_reloc = iter([[], [reloc_fish]])
+        seq_hit = iter([hit_ret, hit_ret])
+        res_reloc = cv_mod._confirm_verified_hit(
+            ret=hit_ret, phase=cv_mod._ApproachTarget(target=cv_mod._TrackedFish.from_live(target, 0.0)),
+            now_t=0.0, aim_deadline=4.5, center_nudges_done=0, quality_policy="all",
+            runtime=rt_c, servo=servo, evidence=cv_mod._AimEvidence(last_frame=f0),  # type: ignore[arg-type]
+            detect_reticle=lambda _f, _h: next(seq_hit), scan_fish=lambda _f, _ex, _snap: next(scan_reloc),
+            abort_check=None, move_fn=lambda *_a, **_kw: True, monotonic_fn=lambda: 0.0,
+            confirm_unseen_hit=True,
+        )
+        self.assertIsInstance(res_reloc, cv_mod._RecheckContinue)
+
+        # Frame 1 & 2: steady lock (10px drift <= 25px), no relocation -> casts!
+        seq_ok = iter([hit_ret, cv_mod.CastReticle("hit", 650, 340, 0.95, 0.97, 0, 195)])
+        res_ok = cv_mod._confirm_verified_hit(
+            ret=hit_ret, phase=cv_mod._ApproachTarget(target=cv_mod._TrackedFish.from_live(target, 0.0)),
+            now_t=0.0, aim_deadline=4.5, center_nudges_done=0, quality_policy="all",
+            runtime=rt_c, servo=servo, evidence=cv_mod._AimEvidence(last_frame=f0),  # type: ignore[arg-type]
+            detect_reticle=lambda _f, _h: next(seq_ok), scan_fish=lambda _f, _ex, _snap: [],
+            abort_check=None, move_fn=lambda *_a, **_kw: True, monotonic_fn=lambda: 0.0,
+            confirm_unseen_hit=True,
+        )
+        self.assertIsInstance(res_ok, cv_mod._ExitHitLocked)
+
+        # 4. Cancel pull attempts 4..6 for dir=right (land_dir=-1, near_bank_tx=530) progress through
+        #    (640,480) -> (530,420) -> (640,420) instead of repeating y=510.
+        ev_cp = cv_mod._AimEvidence(last_frame=f0, last_ret=cv_mod.CastReticle("miss", 720, 520, 0.9, 0.4, 8, 50))
+        cp_sums: list[tuple[int, int]] = []
+        cp_cur = [0, 0]
+
+        def _cp_move(_c, dx: int, dy: int, **_kw) -> bool:
+            cp_cur[0] += dx
+            cp_cur[1] += dy
+            return True
+
+        def _cp_cap() -> np.ndarray:
+            cp_sums.append((cp_cur[0], cp_cur[1]))
+            cp_cur[0] = 0
+            cp_cur[1] = 0
+            return f0
+
+        cp_rings = iter([
+            cv_mod.CastReticle("miss", 640, 520, 0.9, 0.4, 8, 50),  # after 0
+            cv_mod.CastReticle("miss", 640, 520, 0.9, 0.4, 8, 50),  # after 1
+            cv_mod.CastReticle("miss", 640, 520, 0.9, 0.4, 8, 50),  # after 2
+            cv_mod.CastReticle("miss", 640, 520, 0.9, 0.4, 8, 50),  # after 3 -> attempt 4 targets (640,480): dx==0, dy<0
+            cv_mod.CastReticle("miss", 640, 480, 0.9, 0.4, 8, 50),  # after 4 -> attempt 5 targets (530,420): dx<0, dy<0
+            cv_mod.CastReticle("miss", 530, 420, 0.9, 0.4, 8, 50),  # after 5 -> attempt 6 targets (640,420): dx>0, dy==0
+            cv_mod.CastReticle("red", 640, 420, 0.9, 0.8, 0, 100),  # after 6 -> RED on player tile!
+        ])
+        rt_cp = SimpleNamespace(controller=object(), stopped=False, capture=_cp_cap, sleep=lambda _s: None, log=lambda *_a, **_kw: None)
+        plan_cp = cv_mod._execute_cancel_pull(
+            cv_mod._ExitNeedCancelPull(reason="timeout", abort_triggered=False, target=None),
+            runtime=rt_cp, servo=servo, evidence=ev_cp,  # type: ignore[arg-type]
+            detect_reticle=lambda _f, _h: next(cp_rings, None),
+            move_fn=_cp_move, ocean_side="right", cancel_direction=None,
+            verify_fish_before_release=True, quality_policy="all", track_coastal_target=True,
+            fast_red_release=False, scaled_cancel_pull=True,
+        )
+        self.assertIsInstance(plan_cp, cv_mod._ReleaseCancelled)
+        assert isinstance(plan_cp, cv_mod._ReleaseCancelled)
+        self.assertTrue(plan_cp.on_red)
+        self.assertEqual(cp_sums[4][0], 0)
+        self.assertLess(cp_sums[4][1], 0)
+        self.assertLess(cp_sums[5][0], 0)
+        self.assertLess(cp_sums[5][1], 0)
+        self.assertGreater(cp_sums[6][0], 0)
+        self.assertEqual(cp_sums[6][1], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
