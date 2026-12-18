@@ -4676,6 +4676,122 @@ class InlandPatrolOscillationRegressionTests(unittest.TestCase):
         self.assertEqual(cam_moves, [(0, 270), (0, 270)])
         self.assertEqual(pitch_sleeps, [0.02, 0.02, 0.05])
 
+    def test_r4_r5_f2_mutable_buffer_seg_none_and_switched_target_route_recast(self) -> None:
+        from collections import Counter
+        from unittest.mock import Mock
+
+        # 1. F2: Soft-stop segmentation returning None must NOT trigger a second segment_frame call on same frame.
+        f0 = np.zeros((720, 1280, 3), dtype=np.uint8)
+        f1 = np.ones((720, 1280, 3), dtype=np.uint8)
+        f2 = np.full((720, 1280, 3), 2, dtype=np.uint8)
+        target = FishShadow(450, 340, 800, 52, (425, 320, 50, 40), 220)
+        seg_seen: list[int] = []
+
+        def _seg_none(img: np.ndarray) -> None:
+            seg_seen.append(id(img))
+            return None
+
+        caps_none = iter([f0, f1, f2])
+        rt_none = SimpleNamespace(stopped=False, capture=lambda: next(caps_none, f2), sleep=lambda _s: None, log=lambda *_a, **_kw: None)
+        with (
+            patch.object(ilf, "_hold_keys_pulse"),
+            patch.object(ilf, "_measure_ground_shift_px", side_effect=[(20.0, 0.0), (6.0, 0.0), (6.0, 0.0)]),
+        ):
+            res_none = ilf._approach_shore_airwall(
+                rt_none, _PopupAdapterStub(), target, f0,  # type: ignore[arg-type]
+                detect_fish=lambda _f: [target],
+                plan_line_fn=lambda _f: ilf.LineContour2DPlan(found=True, at_dead_end=False, dist_to_line_px=80.0),
+                target_quality="all", skip_zones=[], water_mask=None,
+                segment_frame=_seg_none,
+                detect_fish_with_water=lambda _f, _w: [target],
+            )
+        # Final frame `f2` was segmented once during soft-stop (returned None) and reused in post-approach scan!
+        self.assertEqual(seg_seen.count(id(f2)), 1)
+        self.assertIsNotNone(res_none.target)
+
+        # 2. R4: Explicit _confirm_inland_fish seg pass-through works cleanly even when capture
+        #    reuses the exact same mutable numpy array across calls AND enforces water_px >= 2500.
+        shared_buf = np.zeros((720, 1280, 3), dtype=np.uint8)
+        small_w = np.zeros((720, 1280), dtype=np.uint8)
+        small_w[:40, :60] = 255  # 2400px (< 2500 -> fish det receives None, >= 2000 -> shore water ok)
+        big_w = np.zeros((720, 1280), dtype=np.uint8)
+        big_w[:60, :60] = 255    # 3600px (>= 2500)
+        seg_results = iter([
+            InlandSegResult(np.zeros_like(small_w), small_w, 0, 2400),
+            InlandSegResult(np.zeros_like(big_w), big_w, 0, 3600),
+        ])
+        received_masks: list[np.ndarray | None] = []
+
+        def _cap_mutate() -> np.ndarray:
+            shared_buf[:] += 1
+            return shared_buf
+
+        rt_mut = SimpleNamespace(stopped=False, capture=_cap_mutate, sleep=lambda _s: None, log=lambda *_a, **_kw: None)
+        seg_out_1: list[InlandSegResult | None] = []
+        seg_out_2: list[InlandSegResult | None] = []
+        ilf._confirm_inland_fish(
+            rt_mut, target, lambda _f: [target],  # type: ignore[arg-type]
+            target_quality="all", skip_zones=[],
+            segment_frame=lambda _f: next(seg_results),
+            detect_fish_with_water=lambda _f, wm: received_masks.append(wm) or [target],
+            seg_out=seg_out_1,
+        )
+        ilf._confirm_inland_fish(
+            rt_mut, target, lambda _f: [target],  # type: ignore[arg-type]
+            target_quality="all", skip_zones=[],
+            segment_frame=lambda _f: next(seg_results),
+            detect_fish_with_water=lambda _f, wm: received_masks.append(wm) or [target],
+            seg_out=seg_out_2,
+        )
+        self.assertIsNone(received_masks[0])
+        self.assertIsNotNone(received_masks[1])
+        self.assertEqual(seg_out_1[0].water_px if seg_out_1[0] is not None else 0, 2400)
+        self.assertEqual(seg_out_2[0].water_px if seg_out_2[0] is not None else 0, 3600)
+
+        # 3. R5: When shore approach switches from land-blocked fish A to same-pond fish B,
+        #    and B returns retry_route (out_of_range), RouteRecast must track shifted fish B (NOT A)
+        #    and must NOT inherit fish A's recast_used flag!
+        fish_a = FishShadow(1020, 480, 800, 52, (995, 460, 50, 40), 381)
+        fish_b = FishShadow(450, 340, 800, 52, (425, 320, 50, 40), 220)
+        approach_switched = ilf._ShoreApproachResult(
+            fish_b, f0, ("left",), 1, 60.0, 0.0, True,
+            water_mask=big_w, water_mask_ready=True, switched_target=True,
+        )
+        counters = ilf._SessionCounters(range_retry=ilf.RouteRecast(fish_a, 0.0, 0.0))
+        seen_recast_used: list[bool] = []
+
+        def _fake_fish_confirmed(*_a, **kw):
+            seen_recast_used.append(bool(kw.get("recast_used")))
+            return ilf._FishAttemptOutcome("retry_route", cancel_reason="out_of_range")
+
+        patrol = ilf._ContinuousLinePatrol(camera_move_fn=lambda *_a, **_kw: True)
+        rt_r5 = SimpleNamespace(controller=object(), stopped=False, capture=lambda: f0, sleep=lambda _s: None, log=lambda *_a, **_kw: None)
+        with (
+            patch.object(ilf, "_approach_shore_airwall", return_value=approach_switched),
+            patch.object(ilf, "is_fish_separated_by_land_barrier", return_value=False),
+            patch.object(ilf, "_fish_confirmed_target", side_effect=_fake_fish_confirmed),
+            patch.object(ilf, "_return_to_white_line", return_value=(-45.0, 15.0)),
+        ):
+            ilf._run_confirmed_school_session(
+                rt_r5, _PopupAdapterStub(), patrol,  # type: ignore[arg-type]
+                initial_target=fish_a, initial_frame=f0, water_mask=big_w,
+                approach_shore=True, segment_frame=lambda _f: None,
+                plan_frame=lambda _f: ilf.LineContour2DPlan(found=True, at_dead_end=False, dist_to_line_px=40.0),
+                detect_fish=lambda _f: [fish_b], detect_fish_with_water=lambda _f, _w: [fish_b],
+                c_vision=Mock(), f_vision=Mock(), detector=Mock(), fd_vision=Mock(),
+                adaptive_tracker=Mock(), stop_ctrl=Mock(timed_stop=lambda: None),
+                net_guard=Mock(), tracker=Mock(), harvest_counts=Counter(),
+                counters=counters, skip_zones=[], target_quality="all",
+                verify_fish_before_release=True, predictive_lead=False, direct_first_move=True,
+                bite_timeout=20.0, reel_timeout=45.0, auto_eat=False, record_harvest=False,
+                footprints_vision=None, footprints_state=Mock(),
+            )
+        self.assertEqual(seen_recast_used, [False])
+        self.assertIsNotNone(counters.range_retry)
+        assert counters.range_retry is not None
+        self.assertAlmostEqual(counters.range_retry.target.cx, 405.0, places=2)
+        self.assertAlmostEqual(counters.range_retry.target.cy, 355.0, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

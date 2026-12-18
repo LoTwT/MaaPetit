@@ -158,3 +158,21 @@ class FlickCalibrationTests(unittest.TestCase):
             self.assertFalse(store.save((9, 9), (True, True)))
         self.assertEqual(store.load(), (5, 6))
         self.assertEqual(list(store.path.parent.iterdir()), [store.path])
+
+    def test_established_unseeded_axis_never_reenters_cold_start_after_window_shrink(self):
+        from maapetit.agent.flick_calibration import GainHistory
+
+        hist = GainHistory((None, None))
+        g = 4.0
+        for _ in range(4):
+            g = hist.accept(1, 4.0, g, confirmed_large=False)
+        self.assertAlmostEqual(g, 4.0, places=4)
+        # Two consecutive confirmed-large shifts widen to +20% and shrink window to 2 samples.
+        g = hist.accept(1, 12.0, g, confirmed_large=True)
+        self.assertAlmostEqual(g, 4.0, places=4)
+        g = hist.accept(1, 12.0, g, confirmed_large=True)
+        self.assertAlmostEqual(g, 4.8, places=4)
+        # Immediate reversal must NOT re-enter cold-start (-35% -> 3.12); stays bounded by +-8%!
+        g_rev = hist.accept(1, 2.0, g, confirmed_large=True)
+        self.assertGreaterEqual(g_rev, round(4.8 * 0.92, 4))
+        self.assertNotAlmostEqual(g_rev, 3.12, places=2)

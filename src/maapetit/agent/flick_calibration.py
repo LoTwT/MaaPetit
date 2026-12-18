@@ -28,6 +28,7 @@ class FlickTrial:
     values: list[float | None] = field(default_factory=lambda: [None, None])
     direct_observed: list[bool] = field(default_factory=lambda: [False, False])
     confirmed_large: list[bool] = field(default_factory=lambda: [False, False])
+    confirmed_large_values: list[float | None] = field(default_factory=lambda: [None, None])
     overshot_axes: list[bool] = field(default_factory=lambda: [False, False])
     corrections: int = 0
     rejected: str = ""
@@ -49,13 +50,15 @@ class GainHistory:
 
     def __init__(self, seed: GainPair = (None, None)) -> None:
         self.samples: list[list[float]] = [[] if value is None else [value] for value in seed]
-        self._seeded: list[bool] = [value is not None for value in seed]
+        self._established: list[bool] = [value is not None for value in seed]
+        self._accepted_count: list[int] = [4 if value is not None else 0 for value in seed]
         self._large_shift_streak: list[int] = [0, 0]
         self._large_shift_sign: list[int] = [0, 0]
 
     def reset_axis(self, axis: int, value: float | None) -> None:
         self.samples[axis] = [] if value is None else [value]
-        self._seeded[axis] = value is not None
+        self._established[axis] = value is not None
+        self._accepted_count[axis] = 4 if value is not None else 0
         self._large_shift_streak[axis] = 0
         self._large_shift_sign[axis] = 0
 
@@ -80,22 +83,26 @@ class GainHistory:
             self._large_shift_streak[axis] = 0
             self._large_shift_sign[axis] = 0
 
+        self._accepted_count[axis] += 1
         window.append(value)
         del window[:-5]
         if len(window) == 1:
             return value
+        if self._accepted_count[axis] >= 4:
+            self._established[axis] = True
 
-        # Cold-start establishing phase (unseeded axis with <= 3 samples): allow a confirmed
-        # large shift to relocate quickly (+-35% per cast) and drop stale low seeds so one
-        # early near-shore cast cannot pin convergence to +8%/cast for an hour.
-        if is_large and not self._seeded[axis] and len(window) <= 3:
+        # Cold-start establishing phase (unseeded axis with < 4 total accepted casts):
+        # allow a confirmed large shift to relocate quickly (+-35% per cast) and drop stale
+        # low seeds so one early near-shore cast cannot pin convergence to +8%/cast for an hour.
+        if is_large and not self._established[axis]:
             window[:] = [value]
             limit = current * 0.35
             delta = value - current
             return round(current + max(-limit, min(limit, delta)), 4)
 
-        # Established / disk-seeded steady state: require two consecutive casts confirming
-        # a large shift in the same direction before widening the per-cast cap to +-20%.
+        # Established / disk-seeded steady state: once established, never re-enter cold-start
+        # even if the window shrinks; require two consecutive same-direction casts confirming
+        # a large shift before widening the per-cast cap to +-20%.
         if is_large and self._large_shift_streak[axis] >= 2:
             window[:] = window[-2:]
             limit = current * 0.20
