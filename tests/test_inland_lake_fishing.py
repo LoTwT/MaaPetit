@@ -4512,6 +4512,94 @@ class InlandPatrolOscillationRegressionTests(unittest.TestCase):
         assert res_fb.target is not None
         self.assertEqual((res_fb.target.cx, res_fb.target.cy), (450, 320))
 
+    def test_shore_approach_empty_frame_retry_land_barrier_switch_and_quick_pitch(self) -> None:
+        # 1. Empty first post-approach frame retries once (70ms) and recovers fish instead of aborting.
+        f0 = np.zeros((720, 1280, 3), dtype=np.uint8)
+        f1 = np.ones((720, 1280, 3), dtype=np.uint8)
+        target = FishShadow(450, 340, 800, 52, (425, 320, 50, 40), 220)
+        caps = iter([f0, f0, f1])
+        sleeps: list[float] = []
+        rt = SimpleNamespace(
+            stopped=False,
+            capture=lambda: next(caps, f1),
+            sleep=lambda s: sleeps.append(s),
+            log=lambda *_a, **_kw: None,
+        )
+        scan_calls = [0]
+
+        def _det(img: np.ndarray) -> list[FishShadow]:
+            scan_calls[0] += 1
+            return [] if scan_calls[0] == 1 else [target]
+
+        with (
+            patch.object(ilf, "_hold_keys_pulse"),
+            patch.object(ilf, "_measure_ground_shift_px", side_effect=[(0.0, 0.0), (0.0, 0.0)]),
+        ):
+            res = ilf._approach_shore_airwall(
+                rt, _PopupAdapterStub(), target, f0,  # type: ignore[arg-type]
+                detect_fish=_det,
+                plan_line_fn=lambda _f: ilf.LineContour2DPlan(True, 0.0, 0.0, 80.0, 220.0, False),
+                target_quality="all", skip_zones=[], water_mask=None,
+            )
+        self.assertEqual(scan_calls[0], 2)
+        self.assertIn(0.07, sleeps)
+        self.assertIsNotNone(res.target)
+
+        # 2. When matched fish near exp_xy is behind a land barrier, switch to another unblocked fish in same frame.
+        water = np.zeros((720, 1280), dtype=np.uint8)
+        water[280:500, 350:580] = 255    # same pond on left
+        water[320:540, 960:1180] = 255   # far pond across dry land on right
+        blocked_orig = FishShadow(1020, 480, 800, 52, (995, 460, 50, 40), 381)
+        same_pond = FishShadow(450, 340, 800, 52, (425, 320, 50, 40), 220)
+        seg_res = InlandSegResult(np.zeros_like(water), water, 0, int(np.count_nonzero(water)))
+        rt2 = SimpleNamespace(stopped=False, capture=lambda: f0, sleep=lambda _s: None, log=lambda *_a, **_kw: None)
+        with (
+            patch.object(ilf, "_hold_keys_pulse"),
+            patch.object(ilf, "_measure_ground_shift_px", return_value=(0.0, 0.0)),
+        ):
+            res2 = ilf._approach_shore_airwall(
+                rt2, _PopupAdapterStub(), blocked_orig, f0,  # type: ignore[arg-type]
+                detect_fish=lambda _f: [blocked_orig, same_pond],
+                plan_line_fn=lambda _f: ilf.LineContour2DPlan(True, 0.0, 0.0, 90.0, 220.0, False),
+                target_quality="all", skip_zones=[], water_mask=None,
+                segment_frame=lambda _f: seg_res,
+                detect_fish_with_water=lambda _f, _w: [blocked_orig, same_pond],
+            )
+        self.assertIsNotNone(res2.target)
+        assert res2.target is not None
+        self.assertEqual((res2.target.cx, res2.target.cy), (450, 340))
+
+        # 3. _return_to_white_line scales follow-up pulse duration proportionally to remaining distance.
+        pulse_durs: list[float] = []
+        rt3 = SimpleNamespace(stopped=False, capture=lambda: f0, sleep=lambda _s: None, log=lambda *_a, **_kw: None)
+        approach_stub = ilf._ShoreApproachResult(target, f0, ("left",), 1, 80.0, 0.0, True, last_line_dist_px=130.0)
+        plans = iter([
+            ilf.LineContour2DPlan(found=True, at_dead_end=False, dist_to_line_px=70.0),  # pulse 0 still 70px -> pulse 1 scaled (~0.167s)
+            ilf.LineContour2DPlan(found=True, at_dead_end=False, dist_to_line_px=30.0),  # pulse 1 done!
+        ])
+        with (
+            patch.object(ilf, "_hold_keys_pulse", side_effect=lambda _a, _k, d: pulse_durs.append(d)),
+            patch.object(ilf, "_measure_ground_shift_px", return_value=(-40.0, 0.0)),
+        ):
+            ilf._return_to_white_line(
+                rt3, _PopupAdapterStub(), approach_stub,  # type: ignore[arg-type]
+                plan_line_fn=lambda _f: next(plans), skip_zones=[],
+            )
+        self.assertEqual(len(pulse_durs), 2)
+        self.assertLess(pulse_durs[1], ilf.SHORE_RETURN_PULSE_S)
+        self.assertGreaterEqual(pulse_durs[1], 0.10)
+
+        # 4. restore_pitch_quick sends 2x270=540 counts with faster 0.02/0.05s delays.
+        cam_moves: list[tuple[int, int]] = []
+        pitch_sleeps: list[float] = []
+        patrol = ilf._ContinuousLinePatrol(
+            camera_move_fn=lambda _c, dx, dy: cam_moves.append((dx, dy)) or True,
+        )
+        rt4 = SimpleNamespace(controller=object(), stopped=False, sleep=lambda s: pitch_sleeps.append(s))
+        patrol.restore_pitch_quick(rt4, _PopupAdapterStub())  # type: ignore[arg-type]
+        self.assertEqual(cam_moves, [(0, 270), (0, 270)])
+        self.assertEqual(pitch_sleeps, [0.02, 0.02, 0.05])
+
 
 if __name__ == "__main__":
     unittest.main()
