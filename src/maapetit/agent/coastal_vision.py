@@ -5119,7 +5119,10 @@ def _confirm_verified_hit(
         reanchored = _TrackedFish.from_live(relocated, monotonic_fn())
         next_phase = _ApproachTarget(target=reanchored)
         next_now = reanchored.last_seen_at
-        retargeted = True
+        retargeted = (
+            cur_target is None
+            or math.hypot(relocated.cx - cur_target.x, relocated.cy - cur_target.y) > _COASTAL_CAST_RECHECK_DRIFT
+        )
         runtime.log("抛竿前复核未锁定目标，重新定位鱼影继续瞄准。", detail=True)
     elif isinstance(phase, (_ApproachTarget, _MicroProbing)):
         next_phase = replace(phase, target=phase.target.with_cleared_velocity())
@@ -5357,6 +5360,8 @@ def aim_and_cast_reticle(
     last_move_delta: tuple[int, int] | None = None
     post_flick_pullbacks = 0
     mid_aim_pullback_used = False
+    mid_aim_await_change = False
+    mid_aim_dup_waits = 0
     reticle_ever_seen = False
     ret_fresh_after_move = False
     pre_move_pixels: Frame | None = None
@@ -5433,6 +5438,12 @@ def aim_and_cast_reticle(
                     break
             if ret is None:
                 post_nudge_anchor_xy = None
+                if mid_aim_await_change and pre_move_pixels is not None and mid_aim_dup_waits < 2:
+                    mid_aim_dup_waits += 1
+                    runtime.sleep(0.07)
+                    continue
+                mid_aim_await_change = False
+                mid_aim_dup_waits = 0
                 missing_ret_streak += 1
                 red_stuck_streak = 0
                 last_red_gap = None
@@ -5539,6 +5550,8 @@ def aim_and_cast_reticle(
                             relative_camera(runtime.controller, cdx, cdy, humanize=False)
                         pre_move_pixels = frame[::16, ::16].copy()
                         ret_fresh_after_move = False
+                        mid_aim_await_change = True
+                        mid_aim_dup_waits = 0
                         runtime.sleep(0.08)
                         continue
                 # On sunken inland ponds, the initial reticle (or a downward closed-loop move) can
@@ -5591,6 +5604,9 @@ def aim_and_cast_reticle(
                         relative_camera(runtime.controller, cdx, cdy, humanize=False)
                     pre_move_pixels = frame[::16, ::16].copy()
                     ret_fresh_after_move = False
+                    if mid_aim_unhide_fallback:
+                        mid_aim_await_change = True
+                        mid_aim_dup_waits = 0
                     runtime.sleep(0.09)
                     continue
                 if missing_ret_streak >= max_missing:
@@ -5606,6 +5622,8 @@ def aim_and_cast_reticle(
 
             reticle_ever_seen = True
             missing_ret_streak = 0
+            mid_aim_await_change = False
+            mid_aim_dup_waits = 0
             if not settling or post_flick_pullbacks > 0:
                 last_flick_delta = None
             post_flick_pullbacks = 0

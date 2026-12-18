@@ -1453,6 +1453,19 @@ class ReticleServoAndAimFsmTests(unittest.TestCase):
         self.assertGreaterEqual(pb_dx_b, -460)
         self.assertLess(pb_dx_b, 0)
 
+        # 2b. Pure horizontal post-flick loss pulls back purely horizontally (dx < 0, dy == 0)
+        #     and recovers to a 30px-offset hit that skips center nudge.
+        logs_h: list[str] = []
+        rings_h = iter([_ret("miss", 500, 325), None, None, _ret("hit", 750, 325), _ret("hit", 750, 325)])
+        res_h, moves_h = _run_aim(
+            _aim_rt(lambda: f0, logs=logs_h), lambda *_a, **_kw: next(rings_h, None),
+            _fish(780, 325, dist=160), tracker=_tracker(3.3, 3.3), unhide=True,
+        )
+        self.assertEqual(res_h.status, "hit_cast")
+        self.assertTrue(any(dx < 0 and dy == 0 for dx, dy in moves_h))
+        self.assertTrue(any("限幅回拉" in m for m in logs_h))
+        self.assertFalse(any("抛竿前收心" in m for m in logs_h))
+
         # 3. Opening no_reticle at gain_y=7.5 ramps unhide progressively: -240 -> -375 -> -562 (chunks <=260).
         t_center = _fish(640, 340)
         tr_u = _tracker(4.7, 7.5)
@@ -1527,40 +1540,118 @@ class ReticleServoAndAimFsmTests(unittest.TestCase):
         self.assertIn((0, -240), nf_moves)
         self.assertTrue(any("尝试上移落点显露（dy=-240）" in m for m in nf_logs))
 
-        # 6. Mid-aim downward closed-loop loss gets >= -240 floor on streak 2 and escalates to -375/-562 on streaks 3-4;
-        #    strong upward closed-loop loss pulls down twice (streaks 2-3) and never pushes upward on streak 4.
+        # 6. Mid-aim recovery tiers grouped by detection tick:
+        #    (a) Downward closed-loop loss (unhide=True, gain_y=7.5): streak 2=-240 floor, streak 3=-375, streak 4=-562;
+        #    (b) Duplicate None frames after streak-2 recovery wait without stacking streak 3, and frozen frames still exit;
+        #    (c) Coastal (unhide=False) downward loss uses pure 50% pullback without -240 floor or upward escalation;
+        #    (d) Upward boundary: dy==-161 pulls down twice (no streak-4 unhide); dy==-160 escalates upward on streaks 3-4.
+        def _run_step_grouped(
+            frames: list[np.ndarray],
+            rings: list[cv_mod.CastReticle | None],
+            target: cv_mod.FishShadow,
+            *,
+            tr: cv_mod.CoastalAdaptiveTracker,
+            unhide: bool,
+        ) -> tuple[cv_mod.AimResult, dict[int, tuple[int, int]], list[str]]:
+            f_it, r_it = iter(frames), iter(rings)
+            step = [-1]
+            grouped: dict[int, tuple[int, int]] = {}
+            logs_g: list[str] = []
+
+            def _det(*_a, **_kw):
+                step[0] += 1
+                return next(r_it, None)
+
+            def _mv(_c, dx: int, dy: int, **_kw) -> bool:
+                px, py = grouped.get(step[0], (0, 0))
+                grouped[step[0]] = (px + dx, py + dy)
+                return True
+
+            res_g, _ = _run_aim(
+                _aim_rt(lambda: next(f_it, frames[-1]), logs=logs_g), _det,
+                target, tracker=tr, unhide=unhide, move_fn=_mv,
+            )
+            return res_g, grouped, logs_g
+
+        alt_frames = [f0, f0, f1, f0, f1, f0, f1, f0, f1, f0, f1, f0, f1]
         low_target = _fish(720, 560, dist=200)
-        dn_logs: list[str] = []
-        dn_frames = iter([f0, f0, f1, f0, f1, f0, f1, f0, f1, f0, f1])
-        dn_rings = iter([
-            _ret("miss", 520, 420), _ret("miss", 700, 480), _ret("miss", 700, 480),  # settle -> downward closed-loop (+dx, +dy)
-            None, None, None, None,  # streaks 1..4 -> streak 2 (-240 floor), streak 3 (-375), streak 4 (-562)
+        dn_rings = [
+            _ret("miss", 520, 420), _ret("miss", 700, 480), _ret("miss", 700, 480),  # step 2: downward closed-loop
+            None, None, None, None,  # steps 3..6 -> streaks 1..4
             _ret("hit", 720, 560), _ret("hit", 720, 560),
-        ])
-        res_dn, dn_moves = _run_aim(
-            _aim_rt(lambda: next(dn_frames, f1), logs=dn_logs), lambda *_a, **_kw: next(dn_rings, None),
-            low_target, tracker=_tracker(4.7, 7.5), unhide=True,
-        )
+        ]
+        res_dn, dn_steps, dn_logs = _run_step_grouped(alt_frames, dn_rings, low_target, tr=_tracker(4.7, 7.5), unhide=True)
         self.assertEqual(res_dn.status, "hit_cast")
-        self.assertTrue(any("闭环纠偏后准星丢失，反向限幅回拉" in m for m in dn_logs))
+        self.assertGreater(dn_steps[2][1], 0)
+        self.assertEqual(dn_steps[4][1], -240)
+        self.assertEqual(dn_steps[5][1], -375)
+        self.assertEqual(dn_steps[6][1], -562)
         self.assertTrue(any("第 2 次, dy=-375" in m for m in dn_logs))
         self.assertTrue(any("第 3 次, dy=-562" in m for m in dn_logs))
-        self.assertTrue(any(dy <= -240 for _, dy in dn_moves))
 
-        up_logs: list[str] = []
-        up_frames = iter([f0, f0, f1, f0, f1, f0, f1, f0, f1, f0, f1])
-        up_rings = iter([
-            _ret("miss", 520, 480), _ret("red", 702, 474), _ret("red", 702, 474),  # settle -> strong upward closed-loop (dy < -160)
-            None, None, None, None,  # streaks 1..4 -> 2 downward pullbacks (streaks 2 & 3), NO upward unhide on streak 4!
-            _ret("hit", 812, 166), _ret("hit", 812, 166),
-        ])
-        res_up, _ = _run_aim(
-            _aim_rt(lambda: next(up_frames, f1), logs=up_logs), lambda *_a, **_kw: next(up_rings, None),
-            high_target, tracker=_tracker(4.7, 7.5), unhide=True,
-        )
-        self.assertEqual(res_up.status, "hit_cast")
-        self.assertEqual(sum(1 for m in up_logs if "闭环纠偏后准星丢失，反向限幅回拉" in m), 2)
-        self.assertFalse(any("加大上移幅度" in m for m in up_logs))
+        # (b) Two duplicate pre-recovery None frames after streak 2 do NOT stack streak 3 (-375).
+        dup_frames = [f0, f0, f1, f0, f1, f0, f0, f0, f1, f0]
+        dup_rings = [
+            _ret("miss", 520, 420), _ret("miss", 700, 480), _ret("miss", 700, 480),
+            None, None,  # step 4 (frame f0) fires streak 2 (-240)
+            None, None,  # steps 5-6: duplicate f0 frames -> must wait without escalating!
+            _ret("hit", 720, 560), _ret("hit", 720, 560),
+        ]
+        res_dup, dup_steps, dup_logs = _run_step_grouped(dup_frames, dup_rings, low_target, tr=_tracker(4.7, 7.5), unhide=True)
+        self.assertEqual(res_dup.status, "hit_cast")
+        self.assertEqual(dup_steps[4][1], -240)
+        self.assertNotIn(5, dup_steps)
+        self.assertNotIn(6, dup_steps)
+        self.assertFalse(any("加大上移幅度" in m for m in dup_logs))
+
+        # Permanently frozen None frames hit the bounded dup-wait cap and still exit cleanly via no_reticle.
+        frozen_frames = [f0, f0, f1, f0, f1, f0] + [f0] * 16
+        frozen_rings = [_ret("miss", 520, 420), _ret("miss", 700, 480), _ret("miss", 700, 480)] + [None] * 16
+        with (
+            patch.object(cv_mod, "_execute_cancel_pull", return_value=cv_mod._ReleaseCancelled("no_reticle", False, None)),
+            patch.object(cv_mod, "_settle_cancelled_release", return_value=cv_mod.AimResult("cancelled", f0, cancel_reason="no_reticle")),
+        ):
+            res_frz, _, _ = _run_step_grouped(frozen_frames, frozen_rings, low_target, tr=_tracker(4.7, 7.5), unhide=True)
+        self.assertEqual((res_frz.status, res_frz.cancel_reason), ("cancelled", "no_reticle"))
+
+        # (c) Coastal (unhide=False): small downward move (dy=+88 -> 50% pullback=-44) has NO -240 floor or upward escalation.
+        coast_target = _fish(700, 500, dist=180)
+        coast_rings = [
+            _ret("miss", 520, 500), _ret("miss", 700, 460), _ret("miss", 700, 460),  # step 2: ey=+40, gain_y=4.0 -> dy=+88
+            None, None, None, None,
+            _ret("hit", 700, 500), _ret("hit", 700, 500),
+        ]
+        res_co, co_steps, co_logs = _run_step_grouped(alt_frames, coast_rings, coast_target, tr=_tracker(4.7, 4.0), unhide=False)
+        self.assertEqual(res_co.status, "hit_cast")
+        self.assertEqual(co_steps[2][1], 88)
+        self.assertEqual(co_steps[4][1], -44)
+        self.assertNotIn(5, co_steps)
+        self.assertNotIn(6, co_steps)
+        self.assertFalse(any("加大上移幅度" in m for m in co_logs))
+
+        # (d) Exact strong-upward boundary: dy==-161 (< -160) pulls down twice (streaks 2 & 3, no streak 4);
+        #     dy==-160 (NOT < -160) pulls down on streak 2 and escalates upward on streaks 3-4.
+        bnd_target = _fish(700, 340, dist=180)
+        bnd_rings = [
+            _ret("miss", 520, 340), _ret("miss", 700, 398), _ret("miss", 700, 398),  # step 2: ey=-58, dist=58 (scale=0.55)
+            None, None, None, None,
+            _ret("hit", 700, 340), _ret("hit", 700, 340),
+        ]
+        res_161, st_161, logs_161 = _run_step_grouped(alt_frames, bnd_rings, bnd_target, tr=_tracker(4.7, 5.15), unhide=True)
+        self.assertEqual(res_161.status, "hit_cast")
+        self.assertEqual(st_161[2][1], -161)
+        self.assertEqual(st_161[4][1], 80)
+        self.assertEqual(st_161[5][1], 80)
+        self.assertNotIn(6, st_161)
+        self.assertFalse(any("加大上移幅度" in m for m in logs_161))
+
+        res_160, st_160, logs_160 = _run_step_grouped(alt_frames, bnd_rings, bnd_target, tr=_tracker(4.7, 5.12), unhide=True)
+        self.assertEqual(res_160.status, "hit_cast")
+        self.assertEqual(st_160[2][1], -160)
+        self.assertEqual(st_160[4][1], 80)
+        self.assertEqual(st_160[5][1], -256)
+        self.assertEqual(st_160[6][1], -384)
+        self.assertTrue(any("加大上移幅度" in m for m in logs_160))
 
     def test_awaiting_response_forward_diagonal_travel_and_retry_near_threshold(self) -> None:
         servo = cv_mod._ReticleServo(_tracker(6.0, 6.0, samples=1), 1.0, flick=True)
@@ -1778,6 +1869,24 @@ class ReticleServoAndAimFsmTests(unittest.TestCase):
         self.assertEqual(res_reloc.status, "hit_cast")
         assert tr_reloc._flick_trial is not None
         self.assertEqual(tr_reloc._flick_trial.rejected, "目标重定位")
+
+        # Stationary brief "hit" -> "miss" flicker on the SAME fish (<= 40px) must NOT reject the trial.
+        tr_same = _tracker(3.2, 7.5, samples=1)
+        rt_same = _aim_rt(lambda: f0)
+        tr_same.begin_flick(rt_same, "pond")  # type: ignore[arg-type]
+        same_rings = iter([
+            _ret("hit", 604, 340),   # initial hit (36px from fish_orig: no center nudge, outside 34px micro-probe)
+            _ret("miss", 604, 340),  # brief recheck flicker while fish_orig stays stationary at (640, 340)
+            _ret("hit", 638, 340),   # lock recovers via normal closed-loop step
+            _ret("hit", 638, 340),   # confirmed cast
+        ])
+        res_same, _ = _run_aim(
+            rt_same, lambda *_a, **_kw: next(same_rings, None), fish_orig,
+            tracker=tr_same, fish_detector=lambda _f: [fish_orig],
+        )
+        self.assertEqual(res_same.status, "hit_cast")
+        assert tr_same._flick_trial is not None
+        self.assertEqual(tr_same._flick_trial.rejected, "")
 
     def test_center_nudge_does_not_calibrate_or_count_as_trial_correction(self) -> None:
         frame = np.zeros((720, 1280, 3), dtype=np.uint8)
