@@ -28,6 +28,7 @@ class FlickTrial:
     values: list[float | None] = field(default_factory=lambda: [None, None])
     confirmed_large: list[bool] = field(default_factory=lambda: [False, False])
     confirmed_large_values: list[float | None] = field(default_factory=lambda: [None, None])
+    direct_observed: list[bool] = field(default_factory=lambda: [False, False])
     overshot_axes: list[bool] = field(default_factory=lambda: [False, False])
     corrections: int = 0
     rejected: str = ""
@@ -53,6 +54,9 @@ class GainHistory:
         self._accepted_count: list[int] = [4 if value is not None else 0 for value in seed]
         self._large_shift_streak: list[int] = [0, 0]
         self._large_shift_sign: list[int] = [0, 0]
+
+    def is_established(self, axis: int) -> bool:
+        return self._established[axis]
 
     def reset_axis(self, axis: int, value: float | None) -> None:
         self.samples[axis] = [] if value is None else [value]

@@ -456,12 +456,20 @@ class CoastalAdaptiveTracker:
         reason = trial.rejected
         if cache is not None and (viewport is None or viewport.content_size != cache.key[1:]):
             reason = "分辨率改变"
+        partial_large_axes = (
+            trial.confirmed_large[0]
+            and trial.confirmed_large_values[0] is not None
+            and not self._gain_history.is_established(0),
+            trial.confirmed_large[1]
+            and trial.confirmed_large_values[1] is not None
+            and not self._gain_history.is_established(1),
+        )
         allow_partial_large = (
             result.status == "hit_cast"
             and not runtime.stopped
             and reason == "多次纠偏"
             and trial.corrections <= 6
-            and any(trial.confirmed_large)
+            and any(partial_large_axes)
         )
         if result.status != "hit_cast" or runtime.stopped or (reason and not allow_partial_large):
             self._correction_gain = trial.previous_candidates
@@ -473,7 +481,7 @@ class CoastalAdaptiveTracker:
             return
         x, y = trial.values
         if allow_partial_large:
-            if trial.confirmed_large[0] and trial.confirmed_large_values[0] is not None:
+            if partial_large_axes[0]:
                 x = trial.confirmed_large_values[0]
             else:
                 x = None
@@ -481,7 +489,7 @@ class CoastalAdaptiveTracker:
                     self._correction_gain[0] = trial.previous_candidates[0]
                 else:
                     self._correction_gain.pop(0, None)
-            if trial.confirmed_large[1] and trial.confirmed_large_values[1] is not None:
+            if partial_large_axes[1]:
                 y = trial.confirmed_large_values[1]
             else:
                 y = None
@@ -535,6 +543,9 @@ class CoastalAdaptiveTracker:
 
     def axis_calibrated(self, axis: int) -> bool:
         return self._reticle_samples[axis] > 0
+
+    def axis_established(self, axis: int) -> bool:
+        return self._gain_history.is_established(axis)
 
     def clear_correction_gain(self, axis: int) -> None:
         self._correction_gain.pop(axis, None)
@@ -635,6 +646,7 @@ class CoastalAdaptiveTracker:
         *,
         observed: tuple[bool, bool] = (True, True),
         confirmed_large: tuple[bool, bool] = (False, False),
+        direct: bool = False,
     ) -> None:
         """Persist bounded horizontal/vertical reticle gain across casts."""
         gain = _ReticleGain(
@@ -647,6 +659,8 @@ class CoastalAdaptiveTracker:
             for axis, value in ((0, gain.x), (1, gain.y)):
                 if not observed[axis]:
                     continue
+                if direct:
+                    self._flick_trial.direct_observed[axis] = True
                 if confirmed_large[axis]:
                     self._flick_trial.values[axis] = value
                     self._flick_trial.confirmed_large[axis] = True
@@ -3929,6 +3943,15 @@ class _ReticleServo:
                 and trial.overshot_axes[axis]
                 and observed > gain
             )
+            block_upward_after_direct = (
+                self.flick
+                and not direct
+                and self._tracker.axis_established(axis)
+                and trial is not None
+                and trial.direct_observed[axis]
+                and observed > gain
+            )
+            block_upward = block_upward_on_overshoot or block_upward_after_direct
             if (direct or self.flick) and abs(delta - expected) > tolerance:
                 undershoot_closed_loop = self.flick and not direct and observed > gain * 1.45
                 min_delta = 14 if undershoot_closed_loop else 20
@@ -3943,13 +3966,13 @@ class _ReticleServo:
                     same_direction = first_sent * sent > 0
                     if same_direction == (first_gain > gain) and abs(first_gain - observed) <= first_gain * 0.25:
                         target_gain = min(first_gain, observed)
-                        if block_upward_on_overshoot and target_gain > gain:
+                        if block_upward and target_gain > gain:
                             return (None, False)
                         self._tracker.clear_correction_gain(axis)
                         is_large = target_gain > gain * 1.35 or target_gain < gain * 0.74
                         weight = 0.8 if first_gain > gain else 0.95
                         return (gain + weight * (target_gain - gain), is_large)
-                if block_upward_on_overshoot:
+                if block_upward:
                     return (None, False)
                 # The camera can still pan on the first move. Learn from two regular
                 # corrections instead of requiring either to agree with that move.
@@ -3976,11 +3999,14 @@ class _ReticleServo:
                 return (None, False)
             if not direct:
                 self._tracker.clear_correction_gain(axis)
-                if block_upward_on_overshoot:
+                if block_upward:
                     return (None, False)
-            # Keep first-move observations conservative during camera transition while letting
-            # regular closed-loop corrections converge normally (center_nudge is excluded upstream).
-            weight = 0.20 if (self.flick and direct) else 0.45
+            # Cold-start keeps direct conservative (0.20) and closed-loop responsive (0.45);
+            # once established, balance direct and closed-loop at 0.25 to prevent upward drift.
+            if self.flick:
+                weight = 0.25 if self._tracker.axis_established(axis) else (0.20 if direct else 0.45)
+            else:
+                weight = 0.45
             return ((1.0 - weight) * gain + weight * observed, False)
 
         gx, large_x = learn(0, sent_dx, drx, self.gain_x)
@@ -3994,6 +4020,7 @@ class _ReticleServo:
                 self.gain_y * self._vertical_scale,
                 observed=(gx is not None, gy is not None),
                 confirmed_large=(large_x, large_y),
+                direct=direct,
             )
 
     def response(self, ret: CastReticle) -> tuple[float, float, float] | None:
@@ -4761,9 +4788,9 @@ def _execute_cancel_pull(
         return _ReleaseCancelled(reason=reason, on_red=False, target=target)
 
     land_dir = 1 if ocean_side == "left" else -1
-    # Choose mirrored dry-land waypoints; when `scaled_cancel_pull` is active (flick casts),
-    # fall back to the player's own bank / feet on attempts 2–6 so multi-pond layouts never
-    # jump back into an adjacent pond right before release.
+    # Choose mirrored dry-land waypoints strictly outside the player's ~110px minimum
+    # cast-radius ring around (640, 420); when `scaled_cancel_pull` is active (flick casts),
+    # route around the ring onto the player's own lower/bottom/upper bank on attempts 2–6.
     far_land_tx = 640 + land_dir * 340
     near_bank_tx = 640 + land_dir * 110
     max_dx = max(480, min(2200, int(round(260.0 * servo.gain_x)))) if scaled_cancel_pull else 480
@@ -4779,11 +4806,11 @@ def _execute_cancel_pull(
             elif attempt < 4:
                 land_tx, land_ty = near_bank_tx, 500
             elif attempt == 4:
-                land_tx, land_ty = 640, 480
+                land_tx, land_ty = near_bank_tx, 300
             elif attempt == 5:
-                land_tx, land_ty = near_bank_tx, 420
+                land_tx, land_ty = near_bank_tx, 630
             else:
-                land_tx, land_ty = 640, 420
+                land_tx, land_ty = 640, 650
         else:
             land_tx = far_land_tx
             land_ty = 570 if attempt < 4 else 630
@@ -5486,7 +5513,8 @@ def aim_and_cast_reticle(
                         continue
                 # On sunken inland ponds, the initial reticle can spawn tucked beneath the overhanging
                 # grass cliff lip at the bottom edge of the pond; nudging the reticle upward reveals it.
-                # Only trigger when the reticle has never appeared yet, and scale by gain_y in flick mode.
+                # Only trigger when the reticle has never appeared yet, ramping progressively in flick mode
+                # (-240 gentle -> 50*gain_y -> 75*gain_y) so shallow lips are not overshot on step 1.
                 if (
                     unhide_upward_on_miss
                     and not reticle_ever_seen
@@ -5494,14 +5522,23 @@ def aim_and_cast_reticle(
                     and post_flick_pullbacks == 0
                     and missing_ret_streak in (2, 3, 4)
                 ):
-                    unhide_dy = (
-                        -max(240, min(900, int(round(75.0 * servo.gain_y))))
-                        if trace_approach
-                        else -240
-                    )
+                    if trace_approach:
+                        if missing_ret_streak == 2:
+                            unhide_dy = -240
+                        elif missing_ret_streak == 3:
+                            unhide_dy = -max(240, min(650, int(round(50.0 * servo.gain_y))))
+                        else:
+                            unhide_dy = -max(360, min(900, int(round(75.0 * servo.gain_y))))
+                    else:
+                        unhide_dy = -240
                     if missing_ret_streak == 2:
                         runtime.log(
                             f"未识别到抛竿落点，疑似被岸边草地遮挡，尝试上移落点显露（dy={unhide_dy}）。",
+                            detail=True,
+                        )
+                    elif trace_approach:
+                        runtime.log(
+                            f"抛竿落点仍未显露，加大上移幅度（第 {missing_ret_streak - 1} 次, dy={unhide_dy}）。",
                             detail=True,
                         )
                     unhide_chunks = (

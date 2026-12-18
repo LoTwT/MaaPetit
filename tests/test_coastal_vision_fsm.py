@@ -1836,9 +1836,9 @@ class ReticleServoAndAimFsmTests(unittest.TestCase):
         tracker = cv_mod.CoastalAdaptiveTracker()
         tracker.record_reticle_gain(6.0, 7.5)
         servo = cv_mod._ReticleServo(tracker, 1.0, flick=True)
-        # ocean_side="left": far_land_tx=980 (adjacent pond on right!), player bank=(640, 480).
+        # ocean_side="left": far_land_tx=980 (adjacent pond on right!), final player bank=(640, 650).
         # Start near player bank (660, 520) across attempts 0..5, then verify attempt 6 pulls
-        # toward (640, 480) (dx < 0, dy < 0) instead of jumping back out to far_land_tx=980 (dx > 0)!
+        # toward (640, 650) (dx < 0, dy > 0) instead of jumping back out to far_land_tx=980 (dx > 0)!
         ev = cv_mod._AimEvidence(last_frame=frame, last_ret=cv_mod.CastReticle("miss", 520, 420, 0.9, 0.4, 8, 50))
         pulls = iter([
             cv_mod.CastReticle("miss", 900, 550, 0.9, 0.4, 8, 50),  # after attempt 0
@@ -1846,8 +1846,8 @@ class ReticleServoAndAimFsmTests(unittest.TestCase):
             cv_mod.CastReticle("miss", 760, 505, 0.9, 0.4, 8, 50),  # after attempt 2
             cv_mod.CastReticle("miss", 720, 505, 0.9, 0.4, 8, 50),  # after attempt 3
             cv_mod.CastReticle("miss", 660, 515, 0.9, 0.4, 8, 50),  # after attempt 4
-            cv_mod.CastReticle("miss", 660, 520, 0.9, 0.4, 8, 50),  # after attempt 5 -> attempt 6 targets (640, 480)
-            cv_mod.CastReticle("red", 640, 480, 0.9, 0.8, 0, 100),  # after attempt 6 -> RED on player bank!
+            cv_mod.CastReticle("miss", 660, 520, 0.9, 0.4, 8, 50),  # after attempt 5 -> attempt 6 targets (640, 650)
+            cv_mod.CastReticle("red", 640, 650, 0.9, 0.8, 0, 100),  # after attempt 6 -> RED on lower center bank!
         ])
         attempt_sums: list[tuple[int, int]] = []
         cur_sum = [0, 0]
@@ -1876,10 +1876,10 @@ class ReticleServoAndAimFsmTests(unittest.TestCase):
         self.assertIsInstance(plan, cv_mod._ReleaseCancelled)
         assert isinstance(plan, cv_mod._ReleaseCancelled)
         self.assertTrue(plan.on_red)
-        # Attempt 0 pulls toward far_land_tx=980 (dx > 0); attempt 6 stays on player bank (640, 480): dx < 0, dy < 0!
+        # Attempt 0 pulls toward far_land_tx=980 (dx > 0); attempt 6 stays on lower center bank (640, 650): dx < 0, dy > 0!
         self.assertGreater(attempt_sums[0][0], 0)
         self.assertLess(attempt_sums[6][0], 0)
-        self.assertLess(attempt_sums[6][1], 0)
+        self.assertGreater(attempt_sums[6][1], 0)
         self.assertTrue(any("取消回拉命中红区" in m and "dir=left" in m and "alt=" not in m for m in logs))
 
         # F2: When reticle is lost (r_hint is None), final attempt 6 pulls straight down (dx == 0),
@@ -2243,16 +2243,48 @@ class ReticleServoAndAimFsmTests(unittest.TestCase):
         ad = SimpleNamespace(release=lambda: None, check=lambda: None)
         fv_stub = SimpleNamespace(tool_tab_ready=False, rod_action_ready=False)
 
-        # 1. Opening no_reticle at gain_y=7.5 scales unhide upward by 75*7.5=-562 (split into <=260 chunks).
+        # 1. Opening no_reticle at gain_y=7.5 ramps unhide progressively: -240 -> -375 -> -562 (all chunks <=260).
         target = cv_mod.FishShadow(640, 340, 400, 82, (620, 325, 40, 30), 160, False, "ai_fish")
         tr_unhide = cv_mod.CoastalAdaptiveTracker()
         tr_unhide.record_reticle_gain(4.7, 7.5)
         tr_unhide.record_reticle_gain(4.7, 7.5)
+        # (a) Shallow lip recovers on step 1 with gentle -240 only.
+        shallow_moves: list[tuple[int, int]] = []
+        shallow_logs: list[str] = []
+        shallow_rings = iter([
+            None,  # streak 1
+            None,  # streak 2 -> gentle dy=-240
+            cv_mod.CastReticle("hit", 640, 340, 0.95, 0.97, 0, 195),
+            cv_mod.CastReticle("hit", 640, 340, 0.95, 0.97, 0, 195),
+        ])
+        rt_shallow = SimpleNamespace(
+            controller=object(), stopped=False, capture_vertical_scale=1.0,
+            capture=lambda: f0, sleep=lambda _s: None,
+            log=lambda m, **_kw: shallow_logs.append(m), find_text=lambda *_a, **_kw: None,
+        )
+        with (
+            patch("maapetit.agent.fishing_vision.set_left_hold"),
+            patch("maapetit.agent.navigation.controller.relative_camera", side_effect=lambda _c, dx, dy, **_kw: shallow_moves.append((dx, dy)) or True),
+        ):
+            res_s = cv_mod.aim_and_cast_reticle(
+                rt_shallow, ad, SimpleNamespace(detect_cast_reticle=lambda *_a, **_kw: next(shallow_rings, None)), fv_stub,  # type: ignore[arg-type]
+                mode="strict", initial_target=target, ocean_side="right",
+                fish_detector=lambda _f: [target], tracker=tr_unhide,
+                verify_fish_before_release=True, predictive_lead=False,
+                direct_first_move=True, unhide_upward_on_miss=True,
+            )
+        self.assertEqual(res_s.status, "hit_cast")
+        self.assertEqual(sum(dy for _dx, dy in shallow_moves), -240)
+        self.assertTrue(any("尝试上移落点显露（dy=-240）" in m for m in shallow_logs))
+
+        # (b) Deep cliff persists through streaks 2, 3, 4 -> escalates -240, -375, -562 (total -1177).
         unhide_moves: list[tuple[int, int]] = []
         unhide_logs: list[str] = []
         unhide_rings = iter([
             None,  # streak 1
-            None,  # streak 2 -> scaled unhide dy=-562!
+            None,  # streak 2 -> -240
+            None,  # streak 3 -> -375 (50 * 7.5)
+            None,  # streak 4 -> -562 (75 * 7.5)
             cv_mod.CastReticle("hit", 640, 340, 0.95, 0.97, 0, 195),
             cv_mod.CastReticle("hit", 640, 340, 0.95, 0.97, 0, 195),
         ])
@@ -2273,9 +2305,11 @@ class ReticleServoAndAimFsmTests(unittest.TestCase):
                 direct_first_move=True, unhide_upward_on_miss=True,
             )
         self.assertEqual(res_u.status, "hit_cast")
-        self.assertEqual(sum(dy for _dx, dy in unhide_moves), -562)
+        self.assertEqual(sum(dy for _dx, dy in unhide_moves), -(240 + 375 + 562))
         self.assertTrue(all(abs(dy) <= 260 for _dx, dy in unhide_moves))
-        self.assertTrue(any("尝试上移落点显露（dy=-562）" in m for m in unhide_logs))
+        self.assertTrue(any("尝试上移落点显露（dy=-240）" in m for m in unhide_logs))
+        self.assertTrue(any("第 2 次, dy=-375" in m for m in unhide_logs))
+        self.assertTrue(any("第 3 次, dy=-562" in m for m in unhide_logs))
 
         # 2. Mid-aim closed-loop move that loses reticle pulls back 50% instead of pushing further up via unhide.
         high_target = cv_mod.FishShadow(812, 166, 400, 82, (792, 151, 40, 30), 280, False, "ai_fish")
@@ -2360,50 +2394,146 @@ class ReticleServoAndAimFsmTests(unittest.TestCase):
         )
         self.assertIsInstance(res_ok, cv_mod._ExitHitLocked)
 
-        # 4. Cancel pull attempts 4..6 for dir=right (land_dir=-1, near_bank_tx=530) progress through
-        #    (640,480) -> (530,420) -> (640,420) instead of repeating y=510.
-        ev_cp = cv_mod._AimEvidence(last_frame=f0, last_ret=cv_mod.CastReticle("miss", 720, 520, 0.9, 0.4, 8, 50))
-        cp_sums: list[tuple[int, int]] = []
-        cp_cur = [0, 0]
+        # 4. Cancel pull attempts 4..6 stay strictly outside the player's ~110px min-radius ring:
+        #    (near_bank_tx, 300) -> (near_bank_tx, 630) -> (640, 650).
+        #    Test both dir=right (near_bank_tx=530) and dir=left (near_bank_tx=750, stalled at x=535).
+        for side, start_x, stuck_x, expected_bank_x in (("right", 720, 745, 530), ("left", 380, 535, 750)):
+            ev_cp = cv_mod._AimEvidence(last_frame=f0, last_ret=cv_mod.CastReticle("miss", start_x, 500, 0.9, 0.4, 8, 50))
+            cp_sums: list[tuple[int, int]] = []
+            cp_cur = [0, 0]
 
-        def _cp_move(_c, dx: int, dy: int, **_kw) -> bool:
-            cp_cur[0] += dx
-            cp_cur[1] += dy
-            return True
+            def _cp_move(_c, dx: int, dy: int, **_kw) -> bool:
+                cp_cur[0] += dx
+                cp_cur[1] += dy
+                return True
 
-        def _cp_cap() -> np.ndarray:
-            cp_sums.append((cp_cur[0], cp_cur[1]))
-            cp_cur[0] = 0
-            cp_cur[1] = 0
-            return f0
+            def _cp_cap() -> np.ndarray:
+                cp_sums.append((cp_cur[0], cp_cur[1]))
+                cp_cur[0] = 0
+                cp_cur[1] = 0
+                return f0
 
-        cp_rings = iter([
-            cv_mod.CastReticle("miss", 640, 520, 0.9, 0.4, 8, 50),  # after 0
-            cv_mod.CastReticle("miss", 640, 520, 0.9, 0.4, 8, 50),  # after 1
-            cv_mod.CastReticle("miss", 640, 520, 0.9, 0.4, 8, 50),  # after 2
-            cv_mod.CastReticle("miss", 640, 520, 0.9, 0.4, 8, 50),  # after 3 -> attempt 4 targets (640,480): dx==0, dy<0
-            cv_mod.CastReticle("miss", 640, 480, 0.9, 0.4, 8, 50),  # after 4 -> attempt 5 targets (530,420): dx<0, dy<0
-            cv_mod.CastReticle("miss", 530, 420, 0.9, 0.4, 8, 50),  # after 5 -> attempt 6 targets (640,420): dx>0, dy==0
-            cv_mod.CastReticle("red", 640, 420, 0.9, 0.8, 0, 100),  # after 6 -> RED on player tile!
-        ])
-        rt_cp = SimpleNamespace(controller=object(), stopped=False, capture=_cp_cap, sleep=lambda _s: None, log=lambda *_a, **_kw: None)
-        plan_cp = cv_mod._execute_cancel_pull(
-            cv_mod._ExitNeedCancelPull(reason="timeout", abort_triggered=False, target=None),
-            runtime=rt_cp, servo=servo, evidence=ev_cp,  # type: ignore[arg-type]
-            detect_reticle=lambda _f, _h: next(cp_rings, None),
-            move_fn=_cp_move, ocean_side="right", cancel_direction=None,
-            verify_fish_before_release=True, quality_policy="all", track_coastal_target=True,
-            fast_red_release=False, scaled_cancel_pull=True,
+            cp_rings = iter([
+                cv_mod.CastReticle("miss", stuck_x, 480, 0.9, 0.4, 8, 50),        # after 0
+                cv_mod.CastReticle("miss", stuck_x, 480, 0.9, 0.4, 8, 50),        # after 1
+                cv_mod.CastReticle("miss", stuck_x, 480, 0.9, 0.4, 8, 50),        # after 2
+                cv_mod.CastReticle("miss", stuck_x, 480, 0.9, 0.4, 8, 50),        # after 3 -> attempt 4 targets (bank, 300)
+                cv_mod.CastReticle("miss", stuck_x, 480, 0.9, 0.4, 8, 50),        # after 4 -> attempt 5 targets (bank, 630)
+                cv_mod.CastReticle("miss", expected_bank_x, 630, 0.9, 0.4, 8, 50),  # after 5 -> attempt 6 targets (640, 650)
+                cv_mod.CastReticle("red", 640, 650, 0.9, 0.8, 0, 100),            # after 6 -> RED on lower center bank!
+            ])
+            rt_cp = SimpleNamespace(controller=object(), stopped=False, capture=_cp_cap, sleep=lambda _s: None, log=lambda *_a, **_kw: None)
+            plan_cp = cv_mod._execute_cancel_pull(
+                cv_mod._ExitNeedCancelPull(reason="timeout", abort_triggered=False, target=None),
+                runtime=rt_cp, servo=servo, evidence=ev_cp,  # type: ignore[arg-type]
+                detect_reticle=lambda _f, _h: next(cp_rings, None),
+                move_fn=_cp_move, ocean_side=side, cancel_direction=None,
+                verify_fish_before_release=True, quality_policy="all", track_coastal_target=True,
+                fast_red_release=False, scaled_cancel_pull=True,
+            )
+            self.assertIsInstance(plan_cp, cv_mod._ReleaseCancelled)
+            assert isinstance(plan_cp, cv_mod._ReleaseCancelled)
+            self.assertTrue(plan_cp.on_red)
+            bank_sign = 1 if side == "left" else -1
+            # Attempt 4 routes diagonally upward over the min-radius ring toward upper bank (bank, 300).
+            self.assertGreater(cp_sums[4][0] * bank_sign, 0)
+            self.assertLess(cp_sums[4][1], 0)
+            # Attempt 5 routes diagonally downward under the min-radius ring toward lower bank (bank, 630).
+            self.assertGreater(cp_sums[5][0] * bank_sign, 0)
+            self.assertGreater(cp_sums[5][1], 0)
+            # Attempt 6 sweeps from (bank, 630) to (640, 650) (centered on player X & deep downward).
+            self.assertLess(cp_sums[6][0] * bank_sign, 0)
+            self.assertGreater(cp_sums[6][1], 0)
+
+    def test_established_axis_blocks_partial_large_and_upward_closed_loop_after_direct(self) -> None:
+        from maapetit.agent.flick_calibration import GainHistory
+
+        rt = SimpleNamespace(
+            stopped=False, frame_viewport=None,
+            log=lambda *_a, **_kw: None,
         )
-        self.assertIsInstance(plan_cp, cv_mod._ReleaseCancelled)
-        assert isinstance(plan_cp, cv_mod._ReleaseCancelled)
-        self.assertTrue(plan_cp.on_red)
-        self.assertEqual(cp_sums[4][0], 0)
-        self.assertLess(cp_sums[4][1], 0)
-        self.assertLess(cp_sums[5][0], 0)
-        self.assertLess(cp_sums[5][1], 0)
-        self.assertGreater(cp_sums[6][0], 0)
-        self.assertEqual(cp_sums[6][1], 0)
+
+        # 1. Established X axis (seeded from disk / >=4 casts) must NOT commit via allow_partial_large
+        #    on a messy 5-correction cast, while an unestablished Y axis on the SAME cast still commits.
+        tr_mixed = cv_mod.CoastalAdaptiveTracker()
+        tr_mixed._gain_history = GainHistory((4.6, None))
+        tr_mixed.record_reticle_gain(4.6, 3.2)
+        tr_mixed.begin_flick(rt, "pond")  # type: ignore[arg-type]
+        assert tr_mixed._flick_trial is not None
+        tr_mixed.confirm_correction_gain(0, 6.9)  # dirty X candidate during this cast
+        tr_mixed.record_reticle_gain(6.9, 6.8, observed=(True, True), confirmed_large=(True, True))
+        for _ in range(5):
+            tr_mixed._flick_trial.motion(direct=False, probing=False, retry=False)
+        tr_mixed.finish_flick(rt, cv_mod.AimResult("hit_cast", np.zeros((1, 1, 3), dtype=np.uint8)))  # type: ignore[arg-type]
+        assert tr_mixed.reticle_gain is not None
+        self.assertAlmostEqual(tr_mixed.reticle_gain[0], 4.6, places=4)
+        self.assertGreater(tr_mixed.reticle_gain[1], 3.2 * 1.2)
+        self.assertNotIn(0, tr_mixed._correction_gain)  # X candidate rolled back
+
+        # 2. When BOTH axes are established, a 5-correction cast with confirmed_large is skipped completely.
+        tr_both = cv_mod.CoastalAdaptiveTracker()
+        tr_both._gain_history = GainHistory((4.6, 7.5))
+        tr_both.record_reticle_gain(4.6, 7.5)
+        tr_both.begin_flick(rt, "pond")  # type: ignore[arg-type]
+        assert tr_both._flick_trial is not None
+        tr_both.record_reticle_gain(6.8, 7.5, observed=(True, False), confirmed_large=(True, False))
+        for _ in range(5):
+            tr_both._flick_trial.motion(direct=False, probing=False, retry=False)
+        tr_both.finish_flick(rt, cv_mod.AimResult("hit_cast", np.zeros((1, 1, 3), dtype=np.uint8)))  # type: ignore[arg-type]
+        assert tr_both.reticle_gain is not None
+        self.assertAlmostEqual(tr_both.reticle_gain[0], 4.6, places=4)
+
+        # 3. On an established axis, direct uses 0.25 weight; once direct observes within tolerance,
+        #    later closed-loop steps CANNOT push gain UP (neither regular nor confirmed_large),
+        #    while downward closed-loop correction (observed < gain) still works at 0.25 weight.
+        tr_steady = cv_mod.CoastalAdaptiveTracker()
+        tr_steady._gain_history = GainHistory((4.6, 7.5))
+        tr_steady.record_reticle_gain(4.6, 7.5)
+        tr_steady.record_reticle_gain(4.6, 7.5)
+        tr_steady.begin_flick(rt, "pond")  # type: ignore[arg-type]
+        assert tr_steady._flick_trial is not None
+        servo = cv_mod._ReticleServo(tr_steady, 1.0, flick=True)
+        r0 = cv_mod.CastReticle("miss", 500, 400, 0.9, 0.4, 8, 50)
+        servo.send_single(object(), r0, 440, 0, move_fn=lambda *_a, **_kw: True)
+        r1 = cv_mod.CastReticle("miss", 600, 400, 0.9, 0.4, 8, 50)  # obs=4.4 -> 0.75*4.6 + 0.25*4.4 = 4.55
+        servo.calibrate(r1, direct=True)
+        self.assertTrue(tr_steady._flick_trial.direct_observed[0])
+        self.assertAlmostEqual(tr_steady._flick_trial.values[0] or 0.0, 4.55, places=4)
+        # Regular upward closed-loop step (obs=5.4 > 4.55) is blocked.
+        servo.send_single(object(), r1, 162, 0, move_fn=lambda *_a, **_kw: True)
+        r2 = cv_mod.CastReticle("miss", 630, 400, 0.9, 0.4, 8, 50)  # obs=5.4
+        servo.calibrate(r2, direct=False)
+        self.assertAlmostEqual(tr_steady._flick_trial.values[0] or 0.0, 4.55, places=4)
+        # Boundary-damped large upward closed-loop steps (obs=7.5) are also blocked and do not pollute candidates.
+        servo.send_single(object(), r2, 150, 0, move_fn=lambda *_a, **_kw: True)
+        r3 = cv_mod.CastReticle("miss", 650, 400, 0.9, 0.4, 8, 50)  # obs=7.5
+        servo.calibrate(r3, direct=False)
+        self.assertAlmostEqual(tr_steady._flick_trial.values[0] or 0.0, 4.55, places=4)
+        self.assertNotIn(0, tr_steady._correction_gain)
+        # Downward closed-loop step (obs=4.15 < 4.55) IS allowed at 0.25 weight -> 0.75*4.55 + 0.25*4.15 = 4.45.
+        servo.send_single(object(), r3, 166, 0, move_fn=lambda *_a, **_kw: True)
+        r4 = cv_mod.CastReticle("miss", 690, 400, 0.9, 0.4, 8, 50)  # obs=4.15
+        servo.calibrate(r4, direct=False)
+        self.assertAlmostEqual(tr_steady._flick_trial.values[0] or 0.0, 4.45, places=4)
+
+        # 4. Real sensitivity jump (DPI halved: true gain 4.6 -> 8.0) causes direct to fall outside tolerance,
+        #    leaving direct_observed[0]=False so closed-loop confirmed_large still relocates cleanly.
+        tr_dpi = cv_mod.CoastalAdaptiveTracker()
+        tr_dpi._gain_history = GainHistory((4.6, 7.5))
+        tr_dpi.record_reticle_gain(4.6, 7.5)
+        tr_dpi.record_reticle_gain(4.6, 7.5)
+        tr_dpi.begin_flick(rt, "pond")  # type: ignore[arg-type]
+        assert tr_dpi._flick_trial is not None
+        servo_dpi = cv_mod._ReticleServo(tr_dpi, 1.0, flick=True)
+        servo_dpi.send_single(object(), r0, 480, 0, move_fn=lambda *_a, **_kw: True)
+        r_dpi1 = cv_mod.CastReticle("miss", 560, 400, 0.9, 0.4, 8, 50)  # obs=8.0 (outside 4.6*1.35=6.21)
+        servo_dpi.calibrate(r_dpi1, direct=True)
+        self.assertFalse(tr_dpi._flick_trial.direct_observed[0])
+        servo_dpi.send_single(object(), r_dpi1, 240, 0, move_fn=lambda *_a, **_kw: True)
+        r_dpi2 = cv_mod.CastReticle("miss", 590, 400, 0.9, 0.4, 8, 50)  # obs=8.0 -> confirms direct candidate!
+        servo_dpi.calibrate(r_dpi2, direct=False)
+        self.assertTrue(tr_dpi._flick_trial.confirmed_large[0])
+        self.assertGreater(tr_dpi._flick_trial.values[0] or 0.0, 7.0)
 
 
 if __name__ == "__main__":
