@@ -1482,6 +1482,45 @@ class ReticleServoAndAimFsmTests(unittest.TestCase):
         self.assertTrue(cancel_kwargs[0]["fast_red_release"])
         self.assertTrue(cancel_kwargs[0]["scaled_cancel_pull"])
 
+        # (d) R1 main-loop path: after moving off red, re-entering the main loop with repeated
+        #     duplicate pre-move frames until response timeout must keep fast_red_release=False!
+        clock[0] = 0.0
+        cancel_kwargs.clear()
+        cancel_last_states.clear()
+        loop_caps = [0]
+
+        def _cap_dup() -> np.ndarray:
+            loop_caps[0] += 1
+            return f1
+
+        def _sleep_step(s: float) -> None:
+            clock[0] += s
+
+        rt_loop_dup = SimpleNamespace(
+            controller=object(), stopped=False, capture_vertical_scale=1.0,
+            capture=_cap_dup, sleep=_sleep_step,
+            log=lambda *_a, **_kw: None, find_text=lambda *_a, **_kw: None,
+        )
+        with (
+            patch("maapetit.agent.fishing_vision.set_left_hold"),
+            patch("maapetit.agent.navigation.controller.relative_camera", return_value=True),
+            patch("maapetit.agent.task_control.task_time.monotonic", side_effect=lambda: clock[0]),
+            patch.object(cv_mod, "_execute_cancel_pull", side_effect=_fake_cancel),
+            patch.object(cv_mod, "_settle_cancelled_release", return_value=cv_mod.AimResult("cancelled", f1, cancel_reason="timeout")),
+        ):
+            cv_mod.aim_and_cast_reticle(
+                rt_loop_dup, ad,
+                SimpleNamespace(detect_cast_reticle=lambda *_a, **_kw: cv_mod.CastReticle("red", 500, 340, 0.9, 0.8, 0, 100)),
+                fv_stub,  # type: ignore[arg-type]
+                mode="strict", timeout_s=4.5, initial_target=target, ocean_side="right",
+                fish_detector=lambda _f: [target], tracker=cv_mod.CoastalAdaptiveTracker(),
+                verify_fish_before_release=False, predictive_lead=False, direct_first_move=True,
+            )
+        self.assertGreaterEqual(loop_caps[0], 3)  # entered main loop multiple times on duplicate frames
+        self.assertEqual(len(cancel_kwargs), 1)
+        self.assertFalse(cancel_kwargs[0]["fast_red_release"])
+        self.assertTrue(cancel_kwargs[0]["scaled_cancel_pull"])
+
     def test_persistent_red_stuck_counts_five_stalled_moves_and_resets_on_progress_or_missing(self) -> None:
         frame = np.zeros((720, 1280, 3), dtype=np.uint8)
         target = cv_mod.FishShadow(900, 340, 400, 82, (880, 325, 40, 30), 260, False, "ai_fish")

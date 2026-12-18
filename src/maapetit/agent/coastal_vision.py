@@ -5364,9 +5364,19 @@ def aim_and_cast_reticle(
 
             ret = _detect_reticle(frame, None if missing_ret_streak > 0 or retry_pixels is not None else servo.predict_hint())
             evidence.last_ret = ret
-            ret_fresh_after_move = ret is not None
-            if ret_fresh_after_move:
-                pre_move_pixels = None
+            if pre_move_pixels is not None:
+                frame_sub = frame[::16, ::16]
+                moved_frame_seen = (
+                    frame_sub.shape != pre_move_pixels.shape
+                    or not np.array_equal(frame_sub, pre_move_pixels)
+                )
+                if moved_frame_seen:
+                    pre_move_pixels = None
+                    ret_fresh_after_move = ret is not None
+                else:
+                    ret_fresh_after_move = False
+            else:
+                ret_fresh_after_move = ret is not None
             if abort_check is not None:
                 abort_reason = abort_check(frame, ret)
                 if abort_reason:
