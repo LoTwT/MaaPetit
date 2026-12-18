@@ -1521,6 +1521,42 @@ class ReticleServoAndAimFsmTests(unittest.TestCase):
         self.assertFalse(cancel_kwargs[0]["fast_red_release"])
         self.assertTrue(cancel_kwargs[0]["scaled_cancel_pull"])
 
+        # (e) Timed-stop abort on flick (`abort_triggered=True`, `fast_red_release=False`, `scaled_cancel_pull=True`)
+        #     with stale red must NOT short-circuit `on_red=True`; non-flick (`scaled_cancel_pull=False`) keeps old behavior.
+        ev_abort = cv_mod._AimEvidence(last_frame=f1, last_ret=cv_mod.CastReticle("red", 500, 340, 0.9, 0.8, 0, 100))
+        servo_abort = cv_mod._ReticleServo(cv_mod.CoastalAdaptiveTracker(), 1.0, flick=True)
+        abort_moves: list[tuple[int, int]] = []
+        rt_abort = SimpleNamespace(
+            controller=object(), stopped=False, capture=lambda: f1, sleep=lambda _s: None, log=lambda *_a, **_kw: None,
+        )
+        plan_flick = cv_mod._execute_cancel_pull(
+            cv_mod._ExitNeedCancelPull(reason="duration_reached", abort_triggered=True, target=None),
+            runtime=rt_abort, servo=servo_abort, evidence=ev_abort,  # type: ignore[arg-type]
+            detect_reticle=lambda _f, _h: cv_mod.CastReticle("miss", 620, 340, 0.9, 0.4, 8, 50),
+            move_fn=lambda _c, dx, dy, **_kw: abort_moves.append((dx, dy)) or True,
+            ocean_side="right", cancel_direction=None, verify_fish_before_release=False,
+            quality_policy="all", track_coastal_target=True,
+            fast_red_release=False, scaled_cancel_pull=True,
+        )
+        self.assertIsInstance(plan_flick, cv_mod._ReleaseCancelled)
+        assert isinstance(plan_flick, cv_mod._ReleaseCancelled)
+        self.assertFalse(plan_flick.on_red)
+        self.assertGreater(len(abort_moves), 0)
+
+        ev_non_flick = cv_mod._AimEvidence(last_frame=f1, last_ret=cv_mod.CastReticle("red", 500, 340, 0.9, 0.8, 0, 100))
+        plan_non_flick = cv_mod._execute_cancel_pull(
+            cv_mod._ExitNeedCancelPull(reason="duration_reached", abort_triggered=True, target=None),
+            runtime=rt_abort, servo=servo_abort, evidence=ev_non_flick,  # type: ignore[arg-type]
+            detect_reticle=lambda _f, _h: cv_mod.CastReticle("miss", 620, 340, 0.9, 0.4, 8, 50),
+            move_fn=lambda *_a, **_kw: True,
+            ocean_side="right", cancel_direction=None, verify_fish_before_release=False,
+            quality_policy="all", track_coastal_target=True,
+            fast_red_release=False, scaled_cancel_pull=False,
+        )
+        self.assertIsInstance(plan_non_flick, cv_mod._ReleaseCancelled)
+        assert isinstance(plan_non_flick, cv_mod._ReleaseCancelled)
+        self.assertTrue(plan_non_flick.on_red)
+
     def test_persistent_red_stuck_counts_five_stalled_moves_and_resets_on_progress_or_missing(self) -> None:
         frame = np.zeros((720, 1280, 3), dtype=np.uint8)
         target = cv_mod.FishShadow(900, 340, 400, 82, (880, 325, 40, 30), 260, False, "ai_fish")

@@ -4681,7 +4681,8 @@ def _execute_cancel_pull(
             clear_source = True
         return (True, clear_source)
 
-    if (exit_state.abort_triggered or fast_red_release) and evidence.last_ret is not None and evidence.last_ret.state == "red":
+    allow_red_release = fast_red_release or (exit_state.abort_triggered and not scaled_cancel_pull)
+    if allow_red_release and evidence.last_ret is not None and evidence.last_ret.state == "red":
         runtime.log("落点已在不可抛红区，直接松手取消。", detail=True)
         return _ReleaseCancelled(reason=reason, on_red=True, target=target)
 
