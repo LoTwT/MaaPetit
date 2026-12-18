@@ -4796,9 +4796,9 @@ def _execute_cancel_pull(
                 # The near waypoint was still wet. Continue downward in the same lane.
                 drag_dx, drag_dy = 0, small_dy
         else:
-            if scaled_cancel_pull and attempt in (3, 4):
+            if scaled_cancel_pull and attempt in (3, 4, 6):
                 drag_dx, drag_dy = 0, blind_dy
-            elif scaled_cancel_pull and attempt >= 5:
+            elif scaled_cancel_pull and attempt == 5:
                 drag_dx, drag_dy = -land_dir * blind_x_mag, blind_dy
             else:
                 drag_dx, drag_dy = land_dir * blind_x_mag, blind_dy
@@ -4903,6 +4903,7 @@ def _confirm_verified_hit(
     monotonic_fn: Callable[[], float],
     center_min_offset: float = _COASTAL_CAST_CENTER_MIN_OFFSET,
     reuse_frame: Frame | None = None,
+    reuse_anchor_xy: tuple[int, int] | None = None,
 ) -> _VerifiedHitOutcome:
     """Recheck a coastal solid-ring lock before release, nudging once if off-center."""
     cur_target = _phase_target(phase)
@@ -4910,6 +4911,8 @@ def _confirm_verified_hit(
     if reuse_frame is not None:
         frame = reuse_frame
         recheck_ret: CastReticle | None = ret
+        if reuse_anchor_xy is not None:
+            preview_xy = reuse_anchor_xy
     else:
         frame = runtime.capture()
         recheck_ret = detect_reticle(frame, preview_xy)
@@ -4943,7 +4946,7 @@ def _confirm_verified_hit(
         recheck_fish, anchor, max_distance=_COASTAL_CAST_VERIFY_RADIUS, is_gold=False,
     ) is not None
     drift = math.hypot(anchor[0] - preview_xy[0], anchor[1] - preview_xy[1])
-    stable_lock = drift <= _COASTAL_CAST_RECHECK_DRIFT
+    stable_lock = (reuse_frame is None or reuse_anchor_xy is not None) and drift <= _COASTAL_CAST_RECHECK_DRIFT
     can_cast_without_detection = stable_lock and relocated is None and not wrong_quality
     if recheck_ret is not None and recheck_ret.state == "hit" and (nearby is not None or can_cast_without_detection):
         confirmed_target = cur_target
@@ -5226,7 +5229,7 @@ def aim_and_cast_reticle(
     cached_ocean: Frame | None = None
     missing_ret_streak = 0
     center_nudges_done = 0
-    just_center_nudged = False
+    post_nudge_anchor_xy: tuple[int, int] | None = None
     red_stuck_streak = 0
     last_red_gap: float | None = None
     last_red_target_xy: tuple[float, float] | None = None
@@ -5306,7 +5309,7 @@ def aim_and_cast_reticle(
                     )
                     break
             if ret is None:
-                just_center_nudged = False
+                post_nudge_anchor_xy = None
                 missing_ret_streak += 1
                 red_stuck_streak = 0
                 last_red_gap = None
@@ -5421,7 +5424,7 @@ def aim_and_cast_reticle(
 
             evidence.observe_reticle(frame, ret)
             if ret.state != "hit":
-                just_center_nudged = False
+                post_nudge_anchor_xy = None
 
             # Wait for actual reticle motion, even when the game renders fresh
             # scenery. Never stack compensation on an unacknowledged command.
@@ -5577,8 +5580,11 @@ def aim_and_cast_reticle(
                 direct_pending = False
             rechecked = False
             if ret.state == "hit" and hit_allowed and verify_fish_before_release:
-                post_nudge_frame = frame if (trace_approach and just_center_nudged and ret_fresh_after_move) else None
-                just_center_nudged = False
+                post_nudge_frame = (
+                    frame if (trace_approach and post_nudge_anchor_xy is not None and ret_fresh_after_move) else None
+                )
+                reuse_anchor = post_nudge_anchor_xy if post_nudge_frame is not None else None
+                post_nudge_anchor_xy = None
                 rechecked = True
                 recheck_res = _confirm_verified_hit(
                     ret=ret,
@@ -5597,6 +5603,7 @@ def aim_and_cast_reticle(
                     monotonic_fn=task_time.monotonic,
                     center_min_offset=38.0 if trace_approach else _COASTAL_CAST_CENTER_MIN_OFFSET,
                     reuse_frame=post_nudge_frame,
+                    reuse_anchor_xy=reuse_anchor,
                 )
                 if not isinstance(recheck_res, _RecheckContinue):
                     loop_exit = recheck_res
@@ -5605,7 +5612,11 @@ def aim_and_cast_reticle(
                 now_t = recheck_res.now_t
                 if recheck_res.center_nudge_used:
                     center_nudges_done += 1
-                    just_center_nudged = True
+                    post_nudge_anchor_xy = (
+                        (recheck_res.ret.cx, recheck_res.ret.cy)
+                        if recheck_res.ret is not None
+                        else (ret.cx, ret.cy)
+                    )
                     pre_move_pixels = evidence.last_frame[::16, ::16].copy()
                     ret_fresh_after_move = False
                     skip_next_calibrate = True
@@ -5619,7 +5630,7 @@ def aim_and_cast_reticle(
                 ret = recheck_res.ret
 
             elif ret.state == "hit" and hit_allowed:
-                just_center_nudged = False
+                post_nudge_anchor_xy = None
                 direct_res = _confirm_direct_hit(
                     frame=frame,
                     ret=ret,
@@ -5640,7 +5651,7 @@ def aim_and_cast_reticle(
                     break
                 continue
             else:
-                just_center_nudged = False
+                post_nudge_anchor_xy = None
 
             # Refresh visible open-water fish shadows & estimate 2D swimming velocity on static camera.
             # Cache ocean_mask once on the locked aiming camera (~3x faster loop) and mask out the
