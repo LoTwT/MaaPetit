@@ -596,7 +596,7 @@ def _approach_shore_airwall(
         )
 
     keys = _choose_shore_approach_keys(target, water_mask=water_mask)
-    prev_frame = frame
+    prev_frame = frame.copy()
     exp_x, exp_y = float(target.cx), float(target.cy)
     cum_dx = 0.0
     cum_dy = 0.0
@@ -621,7 +621,7 @@ def _approach_shore_airwall(
         cached_seg_res = _SEG_UNSET
         sdx, sdy = _measure_ground_shift_px(prev_frame, cur_frame)
         step_dist = math.hypot(sdx, sdy)
-        prev_frame = cur_frame
+        prev_frame = cur_frame.copy()
         cum_dx += sdx
         cum_dy += sdy
         exp_x += sdx
@@ -788,7 +788,7 @@ def _return_to_white_line(
         if prev_line_dist is not None
         else SHORE_RETURN_FIRST_PULSE_S
     )
-    prev_frame = frame
+    prev_frame = frame.copy()
     cum_dx = 0.0
     cum_dy = 0.0
     stall_streak = 0
@@ -807,7 +807,7 @@ def _return_to_white_line(
         if nxt is None:
             break
         sdx, sdy = _measure_ground_shift_px(prev_frame, nxt)
-        prev_frame = nxt
+        prev_frame = nxt.copy()
         cum_dx += sdx
         cum_dy += sdy
         nxt_plan = plan_line_fn(nxt)
@@ -2932,9 +2932,10 @@ def _run_confirmed_school_session(
             # of re-tracking the discarded fish A.
             ret_dx, ret_dy = (0.0, 0.0)
             if approach_res is not None:
-                ret_shift = _return_to_white_line(
-                    runtime, adapter, approach_res, plan_line_fn=plan_frame, skip_zones=skip_zones
-                )
+                with timed("approach"):
+                    ret_shift = _return_to_white_line(
+                        runtime, adapter, approach_res, plan_line_fn=plan_frame, skip_zones=skip_zones
+                    )
                 if isinstance(ret_shift, tuple) and len(ret_shift) == 2:
                     ret_dx, ret_dy = float(ret_shift[0]), float(ret_shift[1])
             if not runtime.stopped and stop_ctrl.timed_stop() is None:

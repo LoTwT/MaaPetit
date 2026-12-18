@@ -2517,23 +2517,158 @@ class ReticleServoAndAimFsmTests(unittest.TestCase):
         self.assertAlmostEqual(tr_steady._flick_trial.values[0] or 0.0, 4.45, places=4)
 
         # 4. Real sensitivity jump (DPI halved: true gain 4.6 -> 8.0) causes direct to fall outside tolerance,
-        #    leaving direct_observed[0]=False so closed-loop confirmed_large still relocates cleanly.
+        #    leaving direct_observed[0]=False so two consecutive casts relocate stable gain within +-20% bound.
         tr_dpi = cv_mod.CoastalAdaptiveTracker()
         tr_dpi._gain_history = GainHistory((4.6, 7.5))
         tr_dpi.record_reticle_gain(4.6, 7.5)
         tr_dpi.record_reticle_gain(4.6, 7.5)
-        tr_dpi.begin_flick(rt, "pond")  # type: ignore[arg-type]
-        assert tr_dpi._flick_trial is not None
-        servo_dpi = cv_mod._ReticleServo(tr_dpi, 1.0, flick=True)
-        servo_dpi.send_single(object(), r0, 480, 0, move_fn=lambda *_a, **_kw: True)
-        r_dpi1 = cv_mod.CastReticle("miss", 560, 400, 0.9, 0.4, 8, 50)  # obs=8.0 (outside 4.6*1.35=6.21)
-        servo_dpi.calibrate(r_dpi1, direct=True)
-        self.assertFalse(tr_dpi._flick_trial.direct_observed[0])
-        servo_dpi.send_single(object(), r_dpi1, 240, 0, move_fn=lambda *_a, **_kw: True)
-        r_dpi2 = cv_mod.CastReticle("miss", 590, 400, 0.9, 0.4, 8, 50)  # obs=8.0 -> confirms direct candidate!
-        servo_dpi.calibrate(r_dpi2, direct=False)
-        self.assertTrue(tr_dpi._flick_trial.confirmed_large[0])
-        self.assertGreater(tr_dpi._flick_trial.values[0] or 0.0, 7.0)
+        # Seed a clean steady window so cast 1 alone is held as a single outlier, then cast 2 widens to +20%.
+        tr_dpi._gain_history.accept(0, 4.6, 4.6)
+        tr_dpi._gain_history.accept(0, 4.6, 4.6)
+        for cast_idx in range(2):
+            tr_dpi.begin_flick(rt, "pond")  # type: ignore[arg-type]
+            assert tr_dpi._flick_trial is not None
+            servo_dpi = cv_mod._ReticleServo(tr_dpi, 1.0, flick=True)
+            servo_dpi.send_single(object(), r0, 480, 0, move_fn=lambda *_a, **_kw: True)
+            r_dpi1 = cv_mod.CastReticle("miss", 560, 400, 0.9, 0.4, 8, 50)  # obs=8.0 (outside 4.6*1.35=6.21)
+            servo_dpi.calibrate(r_dpi1, direct=True)
+            self.assertFalse(tr_dpi._flick_trial.direct_observed[0])
+            servo_dpi.send_single(object(), r_dpi1, 240, 0, move_fn=lambda *_a, **_kw: True)
+            r_dpi2 = cv_mod.CastReticle("miss", 590, 400, 0.9, 0.4, 8, 50)  # obs=8.0 -> confirms direct candidate!
+            servo_dpi.calibrate(r_dpi2, direct=False)
+            self.assertTrue(tr_dpi._flick_trial.confirmed_large[0])
+            self.assertGreater(tr_dpi._flick_trial.values[0] or 0.0, 7.0)
+            tr_dpi.finish_flick(rt, cv_mod.AimResult("hit_cast", np.zeros((1, 1, 3), dtype=np.uint8)))  # type: ignore[arg-type]
+            assert tr_dpi.reticle_gain is not None
+            if cast_idx == 0:
+                self.assertAlmostEqual(tr_dpi.reticle_gain[0], 4.6, places=4)
+            else:
+                self.assertGreater(tr_dpi.reticle_gain[0], 5.2)
+                self.assertLessEqual(tr_dpi.reticle_gain[0], round(4.6 * 1.20, 4))
+
+    def test_r7_review_duplicate_frame_mid_pullback_non_flick_unhide_and_second_scan_deadline(self) -> None:
+        f0 = np.zeros((720, 1280, 3), dtype=np.uint8)
+        f1 = np.full((720, 1280, 3), 25, dtype=np.uint8)
+        ad = SimpleNamespace(release=lambda: None, check=lambda: None)
+        fv_stub = SimpleNamespace(tool_tab_ready=False, rod_action_ready=False)
+
+        # R1: Closed-loop move -> duplicate pre-move frame (awaiting_response=True) -> None -> None
+        #     must preserve last_move_delta and still execute the 50% opposite pullback.
+        high_target = cv_mod.FishShadow(812, 166, 400, 82, (792, 151, 40, 30), 280, False, "ai_fish")
+        tr_r1 = cv_mod.CoastalAdaptiveTracker()
+        tr_r1.record_reticle_gain(4.7, 7.5)
+        tr_r1.record_reticle_gain(4.7, 7.5)
+        r1_moves: list[tuple[int, int]] = []
+        r1_logs: list[str] = []
+        r1_frames = iter([f0, f0, f1, f0, f0, f1, f0, f1, f0, f1])
+        r1_rings = iter([
+            cv_mod.CastReticle("miss", 520, 480, 0.9, 0.4, 8, 50),  # initial -> direct flick
+            cv_mod.CastReticle("red", 702, 474, 0.9, 0.8, 0, 100),  # settle #1 (f1)
+            cv_mod.CastReticle("red", 702, 474, 0.9, 0.8, 0, 100),  # settle #2 (f0!=f1) -> closed-loop move (+dx, -dy)
+            cv_mod.CastReticle("red", 702, 474, 0.9, 0.8, 0, 100),  # duplicate pre-move frame (f0)! awaiting_response=True
+            None,  # streak 1 after real move flew off-screen
+            None,  # streak 2 -> MUST still run 50% opposite pullback!
+            cv_mod.CastReticle("hit", 812, 166, 0.95, 0.97, 0, 195),
+            cv_mod.CastReticle("hit", 812, 166, 0.95, 0.97, 0, 195),
+        ])
+        r1_ring_idx = [0]
+        r1_before_cl = [0]
+        r1_after_cl = [0]
+
+        def _r1_detect(*_a, **_kw):
+            idx = r1_ring_idx[0]
+            r1_ring_idx[0] += 1
+            if idx == 2:
+                r1_before_cl[0] = len(r1_moves)
+            elif idx == 3:
+                r1_after_cl[0] = len(r1_moves)
+            return next(r1_rings, None)
+
+        rt_r1 = SimpleNamespace(
+            controller=object(), stopped=False, capture_vertical_scale=1.0,
+            capture=lambda: next(r1_frames, f1), sleep=lambda _s: None,
+            log=lambda m, **_kw: r1_logs.append(m), find_text=lambda *_a, **_kw: None,
+        )
+        with (
+            patch("maapetit.agent.fishing_vision.set_left_hold"),
+            patch("maapetit.agent.navigation.controller.relative_camera", side_effect=lambda _c, dx, dy, **_kw: r1_moves.append((dx, dy)) or True),
+        ):
+            res_r1 = cv_mod.aim_and_cast_reticle(
+                rt_r1, ad, SimpleNamespace(detect_cast_reticle=_r1_detect), fv_stub,  # type: ignore[arg-type]
+                mode="strict", initial_target=high_target, ocean_side="right",
+                fish_detector=lambda _f: [high_target], tracker=tr_r1,
+                verify_fish_before_release=True, predictive_lead=False,
+                direct_first_move=True, unhide_upward_on_miss=True,
+            )
+        self.assertEqual(res_r1.status, "hit_cast")
+        self.assertTrue(any("闭环纠偏后准星丢失，反向限幅回拉" in m for m in r1_logs))
+        cl_chunks = r1_moves[r1_before_cl[0]:r1_after_cl[0]]
+        pb_chunks = r1_moves[r1_after_cl[0]:]
+        cl_dx = sum(dx for dx, _dy in cl_chunks)
+        cl_dy = sum(dy for _dx, dy in cl_chunks)
+        pb_dx = sum(dx for dx, _dy in pb_chunks)
+        pb_dy = sum(dy for _dx, dy in pb_chunks)
+        self.assertGreater(cl_dx, 0)
+        self.assertLess(cl_dy, 0)
+        self.assertEqual(pb_dx, int(round(-cl_dx * 0.50)))
+        self.assertEqual(pb_dy, int(round(-cl_dy * 0.50)))
+
+        # R2: Non-flick (direct_first_move=False) mid-aim reticle loss still triggers legacy -240 upward unhide.
+        target_nf = cv_mod.FishShadow(640, 340, 400, 82, (620, 325, 40, 30), 160, False, "ai_fish")
+        nf_moves: list[tuple[int, int]] = []
+        nf_logs: list[str] = []
+        nf_rings = iter([
+            cv_mod.CastReticle("miss", 540, 440, 0.9, 0.4, 8, 50),  # reticle_ever_seen=True, moves once
+            None,  # streak 1
+            None,  # streak 2 -> legacy -240 unhide must still fire when direct_first_move=False!
+            cv_mod.CastReticle("hit", 640, 340, 0.95, 0.97, 0, 195),
+            cv_mod.CastReticle("hit", 640, 340, 0.95, 0.97, 0, 195),
+        ])
+        rt_nf = SimpleNamespace(
+            controller=object(), stopped=False, capture_vertical_scale=1.0,
+            capture=lambda: f0, sleep=lambda _s: None,
+            log=lambda m, **_kw: nf_logs.append(m), find_text=lambda *_a, **_kw: None,
+        )
+        with (
+            patch("maapetit.agent.fishing_vision.set_left_hold"),
+            patch("maapetit.agent.navigation.controller.relative_camera", side_effect=lambda _c, dx, dy, **_kw: nf_moves.append((dx, dy)) or True),
+        ):
+            res_nf = cv_mod.aim_and_cast_reticle(
+                rt_nf, ad, SimpleNamespace(detect_cast_reticle=lambda *_a, **_kw: next(nf_rings, None)), fv_stub,  # type: ignore[arg-type]
+                mode="strict", initial_target=target_nf, ocean_side="right",
+                fish_detector=lambda _f: [target_nf], tracker=cv_mod.CoastalAdaptiveTracker(),
+                verify_fish_before_release=True, predictive_lead=False,
+                direct_first_move=False, unhide_upward_on_miss=True,
+            )
+        self.assertEqual(res_nf.status, "hit_cast")
+        self.assertIn((0, -240), nf_moves)
+        self.assertTrue(any("尝试上移落点显露（dy=-240）" in m for m in nf_logs))
+
+        # R3: Chained confirm_unseen_hit second scan_fish crossing aim_deadline must return timeout, not cast!
+        servo = cv_mod._ReticleServo(tr_r1, 1.0, flick=True)
+        hit_ret = cv_mod.CastReticle("hit", 640, 340, 0.95, 0.97, 0, 195)
+        clock = [0.0]
+
+        def _sleep_adv(s: float) -> None:
+            clock[0] += s
+
+        def _slow_scan(_f, _ex, _snap) -> list[cv_mod.FishShadow]:
+            clock[0] += 0.075  # 1st scan: 0.075s; sleep 0.065s -> 0.140s (<0.20s); 2nd scan -> 0.215s (>=0.20s)!
+            return []
+
+        rt_dl = SimpleNamespace(stopped=False, controller=object(), capture=lambda: f1, sleep=_sleep_adv, log=lambda *_a, **_kw: None)
+        seq_dl = iter([hit_ret, hit_ret])
+        res_dl = cv_mod._confirm_verified_hit(
+            ret=hit_ret, phase=cv_mod._ApproachTarget(target=cv_mod._TrackedFish.from_live(target_nf, 0.0)),
+            now_t=0.0, aim_deadline=0.20, center_nudges_done=0, quality_policy="all",
+            runtime=rt_dl, servo=servo, evidence=cv_mod._AimEvidence(last_frame=f0),  # type: ignore[arg-type]
+            detect_reticle=lambda _f, _h: next(seq_dl), scan_fish=_slow_scan,
+            abort_check=None, move_fn=lambda *_a, **_kw: True, monotonic_fn=lambda: clock[0],
+            confirm_unseen_hit=True,
+        )
+        self.assertIsInstance(res_dl, cv_mod._ExitNeedCancelPull)
+        assert isinstance(res_dl, cv_mod._ExitNeedCancelPull)
+        self.assertEqual(res_dl.reason, "timeout")
 
 
 if __name__ == "__main__":

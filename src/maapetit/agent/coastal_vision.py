@@ -5023,6 +5023,12 @@ def _confirm_verified_hit(
             recheck_fish2 = scan_fish(frame2, None, _phase_first_live_snap(phase))
             if runtime.stopped:
                 return _ExitUserStopped(frame=frame2)
+            if monotonic_fn() >= aim_deadline:
+                return _ExitNeedCancelPull(
+                    reason="timeout",
+                    abort_triggered=False,
+                    target=cur_target,
+                )
             compatible2 = [f for f in recheck_fish2 if not require_gold or f.is_gold]
             anchor2 = (recheck_ret2.cx, recheck_ret2.cy)
             nearby2 = match_fish_shadow(compatible2, anchor2, max_distance=_COASTAL_CAST_VERIFY_RADIUS)
@@ -5517,7 +5523,7 @@ def aim_and_cast_reticle(
                 # (-240 gentle -> 50*gain_y -> 75*gain_y) so shallow lips are not overshot on step 1.
                 if (
                     unhide_upward_on_miss
-                    and not reticle_ever_seen
+                    and (not trace_approach or not reticle_ever_seen)
                     and not settling
                     and post_flick_pullbacks == 0
                     and missing_ret_streak in (2, 3, 4)
@@ -5569,9 +5575,7 @@ def aim_and_cast_reticle(
             missing_ret_streak = 0
             if not settling or post_flick_pullbacks > 0:
                 last_flick_delta = None
-            last_move_delta = None
             post_flick_pullbacks = 0
-            mid_aim_pullback_used = False
             cur_target = _phase_target(phase)
             if debug_hud.is_active():
                 debug_hud.update_fishing(
@@ -5626,6 +5630,8 @@ def aim_and_cast_reticle(
                     phase = _ApproachTarget(target=phase.target)
                 runtime.log(f"纠偏复测仍未响应，重新定位后限幅重试：{detail}。", detail=True)
             retry_pixels = None
+            last_move_delta = None
+            mid_aim_pullback_used = False
 
             # Observe the long move before calibrating or issuing a second input.
             # Re-enter the normal loop to preserve the deadline and stop checks.

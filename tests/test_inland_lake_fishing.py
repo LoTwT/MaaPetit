@@ -5064,6 +5064,37 @@ class InlandPatrolOscillationRegressionTests(unittest.TestCase):
         )
         self.assertEqual(ret_caps[0], 0)
 
+        # 2b. R4: Rotating A/B capture buffer overwriting initial_frame in-place on pulse 0
+        #     must still measure real ground shift and translate skip_zones accurately.
+        rng = np.random.default_rng(7)
+        base_tex = rng.integers(30, 220, size=(720, 1280, 3), dtype=np.uint8)
+        shifted_tex = np.roll(base_tex, shift=48, axis=1)  # +48px ground shift along +X
+        buf_a = base_tex.copy()
+        buf_b = np.zeros_like(base_tex)
+        slot_state = [0]
+
+        def _rotating_capture() -> np.ndarray:
+            # First call reuses buf_a in-place (simulating A -> confirm B -> return step overwrites A!).
+            idx = slot_state[0]
+            slot_state[0] += 1
+            target_buf = buf_a if idx % 2 == 0 else buf_b
+            np.copyto(target_buf, shifted_tex)
+            return target_buf
+
+        rt_rot = SimpleNamespace(stopped=False, capture=_rotating_capture, sleep=lambda _s: None, log=lambda *_a, **_kw: None)
+        approach_far = ilf._ShoreApproachResult(target, buf_a, ("left",), 1, -70.0, 0.0, False, last_line_dist_px=150.0)
+        zones_rot = [(500.0, 360.0, ilf.task_time.monotonic() + 8.0)]
+        with patch.object(ilf, "_hold_keys_pulse"):
+            shift_dx, shift_dy = ilf._return_to_white_line(
+                rt_rot, _PopupAdapterStub(), approach_far,  # type: ignore[arg-type]
+                plan_line_fn=lambda _f: ilf.LineContour2DPlan(found=True, at_dead_end=False, dist_to_line_px=40.0),
+                skip_zones=zones_rot, initial_frame=buf_a,
+            )
+        self.assertGreater(shift_dx, 40.0)
+        self.assertLess(abs(shift_dy), 5.0)
+        self.assertEqual(len(zones_rot), 1)
+        self.assertGreater(zones_rot[0][0], 540.0)
+
         # 3. Flick bobber re-anchor rejects 96px offset (Cast 70 regression), keeping drop_xy protection;
         #    non-flick preserves legacy 105px radius.
         drop_xy = (674, 345)
