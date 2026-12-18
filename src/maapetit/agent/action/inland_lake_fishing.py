@@ -645,13 +645,27 @@ def _approach_shore_airwall(
 
     post_water: Frame | None = None
     post_water_ready = False
-    if segment_frame is not None and detect_fish_with_water is not None:
-        post_seg = cached_seg_res if (cached_seg_frame is prev_frame) else segment_frame(prev_frame)
-        post_water = post_seg.water_mask if (post_seg is not None and post_seg.water_px >= 2000) else None
-        post_water_ready = True
-        raw_fishes = detect_fish_with_water(prev_frame, post_water)
-    else:
-        raw_fishes = detect_fish(prev_frame)
+
+    def _scan_post_approach(img: Frame, cached: InlandSegResult | None = None) -> tuple[list[FishShadow], Frame | None, bool]:
+        if segment_frame is not None and detect_fish_with_water is not None:
+            seg_res = cached if cached is not None else segment_frame(img)
+            wm = seg_res.water_mask if (seg_res is not None and seg_res.water_px >= 2000) else None
+            return (detect_fish_with_water(img, wm), wm, True)
+        return (detect_fish(img), None, False)
+
+    raw_fishes, post_water, post_water_ready = _scan_post_approach(
+        prev_frame,
+        cached=cached_seg_res if (cached_seg_frame is prev_frame) else None,
+    )
+    if (moved_pulses > 0 or hit_airwall) and not raw_fishes and not runtime.stopped:
+        # One quick 70ms recheck before walking all the way back to the white line (~4.3s),
+        # eliminating single-frame detector flicker right after stopping at the shore air-wall.
+        runtime.sleep(0.07)
+        if not runtime.stopped:
+            retry_frame = runtime.capture()
+            if retry_frame is not None:
+                prev_frame = retry_frame
+                raw_fishes, post_water, post_water_ready = _scan_post_approach(prev_frame)
     fishes = filter_castable_inland_fishes(
         raw_fishes,
         target_quality=target_quality,
@@ -659,6 +673,18 @@ def _approach_shore_airwall(
         now=task_time.monotonic(),
     )
     matched = match_fish_shadow(fishes, (exp_x, exp_y), max_distance=185.0, is_gold=target.is_gold)
+    if matched is not None and is_fish_separated_by_land_barrier(matched, post_water):
+        alt_ready = [
+            f for f in fishes if f is not matched and is_ready_to_cast_inland(f, water_mask=post_water)
+        ]
+        if alt_ready:
+            matched = alt_ready[0]
+        else:
+            alt_unblocked = [
+                f for f in fishes if f is not matched and not is_fish_separated_by_land_barrier(f, post_water)
+            ]
+            if alt_unblocked:
+                matched = alt_unblocked[0]
     if matched is None and fishes:
         ready = [f for f in fishes if is_ready_to_cast_inland(f, water_mask=post_water)]
         if ready:
@@ -731,7 +757,12 @@ def _return_to_white_line(
     for pulse_idx in range(max_pulses):
         if runtime.stopped:
             break
-        dur = first_dur if pulse_idx == 0 else SHORE_RETURN_PULSE_S
+        if pulse_idx == 0:
+            dur = first_dur
+        elif prev_line_dist is not None:
+            dur = min(SHORE_RETURN_PULSE_S, max(0.10, prev_line_dist / 420.0))
+        else:
+            dur = SHORE_RETURN_PULSE_S
         _hold_keys_pulse(adapter, back_keys, dur)
         runtime.sleep(SHORE_APPROACH_SETTLE_S)
         nxt = runtime.capture()
@@ -1107,7 +1138,15 @@ class _ContinuousLinePatrol:
         return True
 
     def restore_pitch_quick(self, runtime: Runtime, adapter: ForegroundInput) -> None:
-        pitch_to_top_down(runtime, adapter, steps=3, dy_step=180, camera_move_fn=self._cam)
+        pitch_to_top_down(
+            runtime,
+            adapter,
+            steps=2,
+            dy_step=270,
+            step_delay=0.02,
+            settle_delay=0.05,
+            camera_move_fn=self._cam,
+        )
 
     def startup(
         self,
@@ -2708,18 +2747,24 @@ def _run_confirmed_school_session(
         )
         if approach_res.target is None or land_barrier_abort:
             abort_ttl = 10.0 if land_barrier_abort else 8.0
-            runtime.log(
-                "靠岸后鱼影与角色间隔着陆地屏障，跳过该区域并返回白线。"
-                if land_barrier_abort
-                else "靠岸后目标鱼影消失，跳过原区域并返回白线。",
-                detail=True,
-            )
             # Record the skip zone(s) in post-approach coordinates BEFORE returning so `_return_to_white_line`
             # shifts them by the actual measured return displacement (even on partial/blocked returns).
             init_shifted_x = float(initial_target.cx) + approach_res.cum_dx
             init_shifted_y = float(initial_target.cy) + approach_res.cum_dy
             skip_x = float(approach_res.target.cx) if approach_res.target is not None else init_shifted_x
             skip_y = float(approach_res.target.cy) if approach_res.target is not None else init_shifted_y
+            runtime.log(
+                (
+                    f"靠岸后鱼影与角色间隔着陆地屏障（原目标 {int(initial_target.cx)},{int(initial_target.cy)}，"
+                    f"跳过区 {int(round(skip_x))},{int(round(skip_y))}，TTL={abort_ttl:.0f}s），跳过该区域并返回白线。"
+                )
+                if land_barrier_abort
+                else (
+                    f"靠岸后目标鱼影消失（原目标 {int(initial_target.cx)},{int(initial_target.cy)}，"
+                    f"跳过区 {int(round(skip_x))},{int(round(skip_y))}，TTL={abort_ttl:.0f}s），跳过原区域并返回白线。"
+                ),
+                detail=True,
+            )
             pending_skip_exp = task_time.monotonic() + 60.0
             skip_zones.append((skip_x, skip_y, pending_skip_exp))
             if (
@@ -3127,11 +3172,18 @@ def run_inland_lake_fishing(
         with timed("seg"):
             return inland_seg.segment(img)
 
+    _last_water_seg: tuple[Frame | None, InlandSegResult | None] = (None, None)
+
     def _segment_water_only(img: Frame) -> InlandSegResult | None:
+        nonlocal _last_water_seg
         if inland_seg is None:
             return None
+        if _last_water_seg[0] is img:
+            return _last_water_seg[1]
         with timed("seg"):
-            return inland_seg.segment(img, refine_white_line_cv=False)
+            res = inland_seg.segment(img, refine_white_line_cv=False)
+        _last_water_seg = (img, res)
+        return res
 
     patrol_ref: list[_ContinuousLinePatrol] = []
     _SEG_UNSET = object()
@@ -3159,9 +3211,12 @@ def run_inland_lake_fishing(
             return InlandLakeFishingResult(False, 0, 0, 0, 0, "missing_fish_model")
 
         def _detect_fish_default(img: Frame) -> list[FishShadow]:
+            seg_res = _segment_water_only(img)
+            wm = seg_res.water_mask if (seg_res is not None and seg_res.water_px >= 2500) else None
             return detect_inland_fish_shadows(
                 img,
-                use_inland_seg=(inland_seg is not None),
+                water_mask=wm,
+                use_inland_seg=False,
                 inland_segmenter=inland_seg,
             )
 
