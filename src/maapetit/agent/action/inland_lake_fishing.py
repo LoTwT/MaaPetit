@@ -193,6 +193,7 @@ ESCAPE_EMPTY_CHECK_AFTER_S: float = 11.5
 ESCAPE_STALE_CHECK_AFTER_S: float = 7.5
 ESCAPE_CHECK_INTERVAL_S: float = 0.35
 ESCAPE_CHECK_RADIUS_PX: float = 105.0
+ESCAPE_FLICK_BOBBER_MAX_OFFSET_PX: float = 65.0
 ESCAPE_STALE_RADIUS_PX: float = 75.0
 ESCAPE_APPROACHING_MAX_RADIUS_PX: float = 165.0
 ESCAPE_APPROACHING_MIN_STEP_PX: float = 12.0
@@ -303,6 +304,7 @@ SHORE_APPROACH_SETTLE_S: float = 0.04
 SHORE_AIRWALL_STALL_PX: float = 9.0
 SHORE_AIRWALL_CONFIRM_STREAK: int = 2
 SHORE_ALREADY_AT_EDGE_PX: float = 90.0
+SHORE_APPROACH_EDGE_STOP_PX: float = 110.0
 SHORE_APPROACH_MAX_DISPLACEMENT_PX: float = 220.0
 SHORE_APPROACH_MAX_LINE_DIST_PX: float = 290.0
 SHORE_APPROACH_CLOSE_FISH_PX: float = 155.0
@@ -563,6 +565,7 @@ def _approach_shore_airwall(
     initial_water_mask_ready: bool = False,
     segment_frame: Callable[[Frame], InlandSegResult | None] | None = None,
     detect_fish_with_water: Callable[[Frame, Frame | None], list[FishShadow]] | None = None,
+    plan_line_with_seg: Callable[[Frame], tuple[LineContour2DPlan, InlandSegResult | None]] | None = None,
 ) -> _ShoreApproachResult:
     """Walk toward the fish/water until bumped against the shoreline air-wall, then reacquire the fish."""
     init_shore_dist = _measure_shore_distance_px((target.cx, target.cy), water_mask)
@@ -642,7 +645,12 @@ def _approach_shore_airwall(
             continue
         stall_streak = 0
         moved_pulses += 1
-        plan = plan_line_fn(cur_frame)
+        seg_now: InlandSegResult | None = None
+        if plan_line_with_seg is not None:
+            plan, seg_now = plan_line_with_seg(cur_frame)
+            cached_seg_res = seg_now
+        else:
+            plan = plan_line_fn(cur_frame)
         if plan.found:
             last_line_dist_px = float(plan.dist_to_line_px)
         else:
@@ -651,6 +659,10 @@ def _approach_shore_airwall(
             break
         if math.hypot(cum_dx, cum_dy) >= SHORE_APPROACH_MAX_DISPLACEMENT_PX:
             break
+        if seg_now is not None and seg_now.water_px >= 2000:
+            cur_shore_dist = _measure_shore_distance_px((exp_x, exp_y), seg_now.water_mask)
+            if cur_shore_dist is not None and cur_shore_dist <= SHORE_APPROACH_EDGE_STOP_PX:
+                break
         if water_mask is None and math.hypot(exp_x - 640.0, exp_y - 450.0) <= SHORE_APPROACH_CLOSE_FISH_PX:
             break
 
@@ -738,6 +750,7 @@ def _return_to_white_line(
     *,
     plan_line_fn: PlanLineFn,
     skip_zones: list[SkipZone],
+    initial_frame: Frame | None = None,
 ) -> tuple[float, float]:
     """Step cleanly back toward the white line after leaving it to fish from the shoreline air-wall."""
     approach_dist = math.hypot(approach.cum_dx, approach.cum_dy)
@@ -747,7 +760,7 @@ def _return_to_white_line(
         or (approach.moved_pulses <= 0 and approach_dist < 15.0)
     ):
         return (0.0, 0.0)
-    frame = runtime.capture()
+    frame = initial_frame if initial_frame is not None else runtime.capture()
     if frame is None:
         return (0.0, 0.0)
     # Skip the pre-pulse segmentation only when the approach already measured a clear off-line distance.
@@ -1779,7 +1792,8 @@ def _make_inland_escape_checker(
                 water_px = int(seg.water_px)
                 if anchored_bobber_xy is None:
                     cand = detect_inland_bobber(frame, water_mask)
-                    if cand is not None and drop_xy is not None and math.dist(cand, drop_xy) > ESCAPE_CHECK_RADIUS_PX:
+                    max_bobber_offset = ESCAPE_FLICK_BOBBER_MAX_OFFSET_PX if flick else ESCAPE_CHECK_RADIUS_PX
+                    if cand is not None and drop_xy is not None and math.dist(cand, drop_xy) > max_bobber_offset:
                         # A distant red object cannot prove the original fish left.
                         if not remote_logged and runtime is not None:
                             runtime.log(f"浮漂候选 {cand} 超出落点 {drop_xy} 保护范围，继续按原落点复核。", detail=True)
@@ -1941,6 +1955,7 @@ def _fish_confirmed_target(
     sampler: CoastalSampleCollector | None = None,
     cast_strategy_key: str = "",
     recast_used: bool = False,
+    chained_cast: bool = False,
     make_aim_fish_detector: Callable[[], FishDetectorFn] | None = None,
 ) -> _FishAttemptOutcome:
     """Run strict reticle aim -> cast -> bite wait -> reel -> settle for one confirmed inland fish."""
@@ -2010,6 +2025,7 @@ def _fish_confirmed_target(
                 predictive_lead=predictive_lead,
                 direct_first_move=direct_first_move,
                 unhide_upward_on_miss=True,
+                confirm_unseen_hit=direct_first_move and chained_cast,
             )
         counters.flick_window.observe(cur_target, aim_res, task_time.monotonic() - aim_start)
         if direct_first_move:
@@ -2779,6 +2795,7 @@ def _run_confirmed_school_session(
     cast_strategy_key: str = "",
     make_aim_fish_detector: Callable[[], FishDetectorFn] | None = None,
     detect_fish_strict_with_water: Callable[[Frame, Frame | None], list[FishShadow]] | None = None,
+    plan_frame_with_seg: Callable[[Frame], tuple[LineContour2DPlan, InlandSegResult | None]] | None = None,
 ) -> tuple[Literal["continue", "stop", "stopped", "network_disconnected", "rod_equip_failed"], float]:
     """Approach shoreline air-wall, chain catches in the same pond, then step back onto the white line."""
     retrying_range = counters.range_retry is not None
@@ -2802,6 +2819,7 @@ def _run_confirmed_school_session(
                 initial_water_mask_ready=initial_water_mask_ready,
                 segment_frame=segment_frame,
                 detect_fish_with_water=detect_fish_strict_with_water,
+                plan_line_with_seg=plan_frame_with_seg,
             )
         if runtime.stopped:
             counters.stop_reason = "手动停止"
@@ -2843,7 +2861,14 @@ def _run_confirmed_school_session(
             ):
                 skip_zones.append((init_shifted_x, init_shifted_y, pending_skip_exp))
             with timed("approach"):
-                _return_to_white_line(runtime, adapter, approach_res, plan_line_fn=plan_frame, skip_zones=skip_zones)
+                _return_to_white_line(
+                    runtime,
+                    adapter,
+                    approach_res,
+                    plan_line_fn=plan_frame,
+                    skip_zones=skip_zones,
+                    initial_frame=approach_res.frame,
+                )
             now_after_return = task_time.monotonic()
             skip_zones[:] = [
                 (zx, zy, now_after_return + abort_ttl if zexp == pending_skip_exp else zexp)
@@ -2856,7 +2881,10 @@ def _run_confirmed_school_session(
 
     chained = 0
     cancel_switches = 0
+    last_standing_frame: Frame | None = None
+    strict_water_scan = detect_fish_strict_with_water or detect_fish_with_water
     while chained < MAX_CHAINED_SCHOOL_CATCHES:
+        last_standing_frame = None
         outcome = _fish_confirmed_target(
             runtime,
             adapter,
@@ -2893,6 +2921,7 @@ def _run_confirmed_school_session(
             sampler=sampler,
             cast_strategy_key=cast_strategy_key,
             recast_used=retrying_range,
+            chained_cast=chained > 0,
             make_aim_fish_detector=make_aim_fish_detector,
         )
         retrying_range = False
@@ -2954,7 +2983,7 @@ def _run_confirmed_school_session(
                     alt_ready = [
                         f
                         for f in filter_castable_inland_fishes(
-                            detect_fish_with_water(alt_cap, alt_water),
+                            strict_water_scan(alt_cap, alt_water),
                             target_quality=target_quality,
                             skip_zones=skip_zones,
                             now=task_time.monotonic(),
@@ -2973,6 +3002,7 @@ def _run_confirmed_school_session(
                             cancel_switches += 1
                             cur_target, cur_frame = alt_confirmed
                             continue
+                    last_standing_frame = alt_cap
             next_skip_until = task_time.monotonic() + inland_cancel_cooldown_s(outcome.cancel_reason)
             break
         if outcome.status == "miss":
@@ -2995,7 +3025,7 @@ def _run_confirmed_school_session(
         nearby_ready = [
             f
             for f in filter_castable_inland_fishes(
-                detect_fish_with_water(after_cap, after_water),
+                strict_water_scan(after_cap, after_water),
                 target_quality=target_quality,
                 skip_zones=skip_zones,
                 now=task_time.monotonic(),
@@ -3003,6 +3033,7 @@ def _run_confirmed_school_session(
             if is_ready_to_cast_inland(f, water_mask=after_water)
         ]
         if not nearby_ready:
+            last_standing_frame = after_cap
             break
         chain_confirm_detect = (
             (lambda img: detect_fish_strict_with_water(img, after_water))
@@ -3018,12 +3049,20 @@ def _run_confirmed_school_session(
             chain_frame_at=chain_frame_at,
         )
         if next_confirmed is None:
+            last_standing_frame = after_cap
             break
         cur_target, cur_frame = next_confirmed
 
     if approach_res is not None:
         with timed("approach"):
-            _return_to_white_line(runtime, adapter, approach_res, plan_line_fn=plan_frame, skip_zones=skip_zones)
+            _return_to_white_line(
+                runtime,
+                adapter,
+                approach_res,
+                plan_line_fn=plan_frame,
+                skip_zones=skip_zones,
+                initial_frame=last_standing_frame,
+            )
     return ("continue", next_skip_until)
 
 
@@ -3145,6 +3184,24 @@ def _emit_inland_telemetry(
             phase_detail["aim_ticks"] = aim_ticks
         if phase_detail:
             extra["phase_detail"] = phase_detail
+        phase_parts = [
+            f"{label}={val:.1f}s"
+            for label, val in (
+                ("巡逻", patrol_s),
+                ("靠岸回线", approach_s),
+                ("瞄准", aim_s),
+                ("抛竿确认", round(budget.get("cast"), 1)),
+                ("等咬钩", round(budget.get("bite_wait"), 1)),
+                ("收线", round(budget.get("reel"), 1)),
+                ("结算", round(budget.get("settle"), 1)),
+                ("进食", eat_s),
+            )
+            if val > 0.0
+        ]
+        if phase_parts:
+            log_fn = getattr(runtime, "log", None)
+            if callable(log_fn):
+                log_fn(f"阶段耗时明细：{'，'.join(phase_parts)}。", detail=True, after_stop=True)
     if counters.hud_recheck_false_stops > 0:
         extra["hud_recheck_false_stops"] = counters.hud_recheck_false_stops
     record_task_metrics(
@@ -3267,6 +3324,12 @@ def run_inland_lake_fishing(
             preferred_side_sign=pref,
             fuse_cv_white_line=fuse_cv_white_line,
         )
+
+    def _plan_frame_with_seg(img: Frame) -> tuple[LineContour2DPlan, InlandSegResult | None]:
+        if not use_default_plan or inland_seg is None:
+            return (_plan_frame(img), None)
+        sr = _segment_frame(img)
+        return (_plan_frame(img, seg_res=sr), sr)
 
     detect_fish: FishDetectorFn
     if fish_detector_fn is not None:
@@ -3715,6 +3778,7 @@ def run_inland_lake_fishing(
                             detect_fish_strict_with_water=lambda img, wm: _detect_fish_with_water(
                                 img, water_mask=wm, for_escape=False, allow_seg=False
                             ),
+                            plan_frame_with_seg=_plan_frame_with_seg if (use_default_plan and inland_seg is not None) else None,
                         )
                         if new_skip_until > skip_fish_until:
                             skip_fish_until = new_skip_until
